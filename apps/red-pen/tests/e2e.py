@@ -389,9 +389,115 @@ def test_prompt_shape():
           "各位同事" in user["content"] and "按时提交" in user["content"])
 
 
+def test_http_error_mapping():
+    """端点报错要翻成人话，别让人以为是自己 key 填错了。
+
+    这条来自真实遭遇：DashScope 的 key 能过鉴权，聊天接口却回
+    400 + type=Arrearage（账户欠费），如果当成普通 HTTP 错误抛出，
+    部署的人会去查 key、查模型名，怎么查都查不出来。
+    这里起一个本地假端点，不联网。
+    """
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    cases = {}
+
+    class Stub(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+            model = body.get("model")
+            code, payload = cases.get(model, (500, {"error": {"message": "unknown"}}))
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, *args):
+            pass
+
+    sock = ThreadingHTTPServer(("127.0.0.1", 0), Stub)
+    port = sock.server_address[1]
+    threading.Thread(target=sock.serve_forever, daemon=True).start()
+
+    cases["arrearage"] = (400, {"error": {"message": "Access denied, please make sure your account "
+                                                     "is in good standing.", "type": "Arrearage"}})
+    cases["overdue"] = (400, {"error": {"message": "overdue-payment", "type": "invalid_request"}})
+    cases["nokey"] = (401, {"error": {"message": "Incorrect API key provided"}})
+    cases["ratelimit"] = (429, {"error": {"message": "Requests rate limit exceeded"}})
+    cases["broken"] = (500, {"error": {"message": "boom"}})
+    cases["ok"] = (200, {"choices": [{"message": {"content": '{"marks":[]}'}}]})
+
+    sys.path.insert(0, APP_DIR)
+    import llm
+
+    context = {"draft_text": "各位同事：\n本周五前提交报名表。", "brief": {"lang": "zh"}}
+    saved = dict(os.environ)
+    try:
+        for model, expect in (("arrearage", "balance"), ("overdue", "balance"),
+                              ("nokey", "auth"), ("ratelimit", "quota"), ("broken", "http")):
+            os.environ["REDPEN_LLM_BASE_URL"] = "http://127.0.0.1:%d/v1" % port
+            os.environ["REDPEN_LLM_API_KEY"] = "sk-test"
+            os.environ["REDPEN_LLM_MODEL"] = model
+            try:
+                llm.generate(context)
+                got = "no-error"
+            except llm.LLMError as exc:
+                got = exc.code
+            check("端点报 %s 时归到 %s" % (model, expect), got == expect, got)
+        # 欠费那条要说「充值后直接重试」，别让人去改配置
+        os.environ["REDPEN_LLM_MODEL"] = "arrearage"
+        try:
+            llm.generate(context)
+            msg = ""
+        except llm.LLMError as exc:
+            msg = exc.message
+        check("欠费提示说了去充值", "充值" in msg, msg[:120])
+        check("欠费提示没让人改 key", "改 key" not in msg and "填错" not in msg, msg[:120])
+    finally:
+        for key in ("REDPEN_LLM_BASE_URL", "REDPEN_LLM_API_KEY", "REDPEN_LLM_MODEL"):
+            os.environ.pop(key, None)
+            if key in saved:
+                os.environ[key] = saved[key]
+        sock.shutdown()
+        sock.server_close()
+
+
+def test_doctor():
+    """上线前自检脚本本身要可信：缺配置时不能假装通过，配齐后要能过。"""
+    doctor = os.path.join(APP_DIR, "scripts", "doctor.py")
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith("REDPEN_")}
+    env["REDPEN_DATA_DIR"] = tempfile.mkdtemp(prefix="rp-doctor-")
+    try:
+        out = subprocess.run([sys.executable, doctor, "--offline"], cwd=APP_DIR, env=env,
+                             capture_output=True, text=True, timeout=60)
+        check("自检在缺配置时失败退出", out.returncode == 1, str(out.returncode))
+        check("自检点明了三个变量名",
+              all(name in out.stdout for name in ("REDPEN_LLM_BASE_URL", "REDPEN_LLM_API_KEY",
+                                                  "REDPEN_LLM_MODEL")))
+        check("自检核对了引擎哈希",
+              "redpen.py" in out.stdout and "anchor.py" in out.stdout
+              and "不一致" not in out.stdout)
+
+        env.update({"REDPEN_LLM_BASE_URL": "https://example.invalid/v1",
+                    "REDPEN_LLM_API_KEY": "sk-not-a-real-key-000000",
+                    "REDPEN_LLM_MODEL": "some-model"})
+        out = subprocess.run([sys.executable, doctor, "--offline"], cwd=APP_DIR, env=env,
+                             capture_output=True, text=True, timeout=60)
+        check("配置齐了自检就过", out.returncode == 0, out.stdout[-200:])
+        check("自检不会把密钥整条打出来", "sk-not-a-real-key-000000" not in out.stdout)
+        check("自检说明了离线没验端点", "--offline" in out.stdout)
+    finally:
+        shutil.rmtree(env["REDPEN_DATA_DIR"], ignore_errors=True)
+
+
 def main():
     base_env = {}
     test_prompt_shape()
+    test_http_error_mapping()
+    test_doctor()
     test_main_flow(base_env)
     test_bad_quote(base_env)
     test_shape_failure(base_env)

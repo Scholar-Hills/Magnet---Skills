@@ -198,6 +198,14 @@ def parse_marks(text):
 
 # ---------------------------------------------------------------- 调用
 
+def _looks_like_billing(detail):
+    """端点用哪套词说「没钱了」都认。只用于把错误翻成人话，不改判定。"""
+    text = (detail or "").lower()
+    return any(word in text for word in
+               ("arrearage", "overdue", "insufficient", "quota exceeded",
+                "balance", "欠费", "余额不足", "not in good standing"))
+
+
 def _post_openai(cfg, messages, json_mode):
     payload = {
         "model": cfg["model"],
@@ -222,6 +230,12 @@ def _post_openai(cfg, messages, json_mode):
             return _post_openai(dict(cfg, json_mode=False), messages, False)
         if exc.code in (401, 403):
             raise LLMError("auth", "模型端点拒绝了这次调用（HTTP %d）：检查服务端的 key 是否有权限。" % exc.code)
+        # 欠费不一定报 402：DashScope 用 400 + type=Arrearage，有的网关用 403 或
+        # 400 + overdue-payment。认这几个词，好让部署的人一眼知道该去充值，
+        # 而不是以为 key 填错了。
+        if exc.code in (400, 402, 403) and _looks_like_billing(detail):
+            raise LLMError("balance", "模型端点说这个账户欠费或余额不足（HTTP %d）：充值后直接重试，"
+                                      "配置不用改。端点原话：%s" % (exc.code, detail[:160]))
         if exc.code == 402:
             raise LLMError("balance", "模型端点返回 402：这个 key 的账户余额不足，充值后可以直接重试。")
         if exc.code == 429:
