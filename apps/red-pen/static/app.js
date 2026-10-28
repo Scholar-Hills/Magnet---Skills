@@ -449,6 +449,10 @@
       hit.tabIndex = 0;
       hit.setAttribute("role", "button");
       hit.setAttribute("aria-label", "第 " + m.id + " 条批注定位：" + m.level_text);
+      // 句尾挂一个编号，和右栏第几条对得上；读屏走 aria-label，不重复念
+      var badge = el("sup", "hit-num", String(m.id));
+      badge.setAttribute("aria-hidden", "true");
+      hit.appendChild(badge);
       hit.addEventListener("click", function () { select(m.id, "draft"); });
       hit.addEventListener("keydown", function (event) {
         if (event.key === "Enter" || event.key === " ") {

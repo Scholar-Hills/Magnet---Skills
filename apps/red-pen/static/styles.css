@@ -538,6 +538,21 @@ textarea:focus {
 }
 .hit:hover { background: var(--red-wash-strong); }
 .hit.level-major { box-shadow: inset 0 -2px 0 var(--red); }
+/* 句尾编号：和右栏卡片上的序号对齐，扫一眼就知道这句对应第几条 */
+.hit-num {
+  font-family: inherit;
+  font-size: .56em;
+  font-style: normal;
+  font-weight: 600;
+  color: var(--red);
+  margin-left: .16em;
+  vertical-align: super;
+  line-height: 0;
+  letter-spacing: 0;
+  opacity: .8;
+}
+.hit.level-minor .hit-num { color: rgba(166, 48, 40, .75); }
+.hit.is-active .hit-num { opacity: 1; }
 .hit.is-active {
   background: var(--red-wash-strong);
   box-shadow: inset 0 -2px 0 var(--red), 0 0 0 2px var(--red);

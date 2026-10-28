@@ -367,8 +367,31 @@ def test_unconfigured_model():
         shutil.rmtree(data, ignore_errors=True)
 
 
+def test_prompt_shape():
+    """提示词自带 JSON 例子，不能被当成 format 占位符。
+
+    这条曾经真的坏过：SYSTEM_PROMPT.format(lang=...) 把 {"marks": [...]} 里的
+    大括号当成字段名，抛 KeyError '"marks"'，于是只有模拟通道能跑，
+    接上真实模型的第一步就崩。这里不联网，只验拼装。
+    """
+    sys.path.insert(0, APP_DIR)
+    import llm
+    msgs = llm.build_messages({
+        "draft_text": "各位同事：\n本周五前提交报名表。",
+        "brief": {"lang": "zh", "audience": "同事", "purpose": "按时提交", "worries": ["含糊"]},
+    })
+    system, user = msgs[0], msgs[1]
+    check("提示词能正常拼出来", system["role"] == "system" and user["role"] == "user")
+    check("提示词里没有残留占位符", "{lang}" not in system["content"])
+    check("提示词里保留了 JSON 例子", '{"marks"' in system["content"])
+    check("批注语言按 brief 写进提示词", "中文" in system["content"])
+    check("正文与写作目的都进了用户消息",
+          "各位同事" in user["content"] and "按时提交" in user["content"])
+
+
 def main():
     base_env = {}
+    test_prompt_shape()
     test_main_flow(base_env)
     test_bad_quote(base_env)
     test_shape_failure(base_env)

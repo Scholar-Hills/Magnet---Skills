@@ -137,7 +137,9 @@ def _brief_block(brief):
 def build_messages(context, feedback=None):
     brief = context.get("brief") or {}
     lang = brief.get("lang") if brief.get("lang") in LANG_TEXT else "zh"
-    system = SYSTEM_PROMPT.format(lang=LANG_TEXT[lang])
+    # 不能用 str.format：提示词里带着 {"marks": [...]} 这样的 JSON 例子，
+    # format 会把大括号当成占位符，直接抛 KeyError。只替换那一个占位符。
+    system = SYSTEM_PROMPT.replace("{lang}", LANG_TEXT[lang])
     user = "【写作目的】\n%s\n\n【稿件正文】（引文只能从这里逐字复制，三重尖括号不是正文）\n<<<\n%s\n>>>" % (
         _brief_block(brief), context["draft_text"])
     if feedback:
@@ -220,6 +222,8 @@ def _post_openai(cfg, messages, json_mode):
             return _post_openai(dict(cfg, json_mode=False), messages, False)
         if exc.code in (401, 403):
             raise LLMError("auth", "模型端点拒绝了这次调用（HTTP %d）：检查服务端的 key 是否有权限。" % exc.code)
+        if exc.code == 402:
+            raise LLMError("balance", "模型端点返回 402：这个 key 的账户余额不足，充值后可以直接重试。")
         if exc.code == 429:
             raise LLMError("quota", "模型端点返回限流或额度不足（HTTP 429），稍后再试。")
         raise LLMError("http", "模型端点返回 HTTP %d：%s" % (exc.code, detail))
