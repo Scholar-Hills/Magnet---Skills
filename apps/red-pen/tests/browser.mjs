@@ -267,6 +267,59 @@ async function runDeleteFlow(browser, label) {
   }
 }
 
+// 访客隔离：两个互不相干的浏览器上下文，B 不该看见 A 的任何东西
+async function runIsolationFlow(browser, label) {
+  const ctxA = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  const ctxB = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  const pageA = await ctxA.newPage();
+  const pageB = await ctxB.newPage();
+  const errors = [];
+  pageA.on("pageerror", (err) => errors.push("A:" + String(err)));
+  pageB.on("pageerror", (err) => errors.push("B:" + String(err)));
+  const SECRET = "访客甲的一份私密稿件，访客乙不该看见";
+  try {
+    await pageA.goto(BASE + "/", { waitUntil: "networkidle" });
+    const statusA = await pageA.evaluate(
+      (text) => fetch("/api/draft", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text })
+      }).then((r) => r.status),
+      SECRET + "\n\n第二段随便写点东西，凑够长度。"
+    );
+    check(`${label} 访客甲交稿成功`, statusA === 200, String(statusA));
+    const stA = await pageA.evaluate(() => fetch("/api/state").then((r) => r.json()));
+    check(`${label} 访客甲看到自己的稿子`, stA.state.has_draft === true, JSON.stringify(stA.state).slice(0, 80));
+
+    await pageB.goto(BASE + "/", { waitUntil: "networkidle" });
+    const stB = await pageB.evaluate(() => fetch("/api/state").then((r) => r.json()));
+    check(`${label} 访客乙是空白首页`, stB.state.has_draft === false, JSON.stringify(stB.state).slice(0, 80));
+
+    const dlB = await pageB.evaluate(() => fetch("/api/download").then((r) => r.status));
+    check(`${label} 访客乙下载不到甲的稿子（404）`, dlB === 404, String(dlB));
+
+    const seen = await pageB.evaluate((secret) => document.body.innerText.includes(secret.slice(0, 8)), SECRET);
+    check(`${label} 访客乙页面上没有甲的正文`, seen === false);
+
+    const usableB = await pageB.evaluate(() => {
+      const input = document.querySelector("#draft-input");
+      const start = document.querySelector("#btn-start");
+      return Boolean(input && !input.disabled && start && start.textContent.trim());
+    });
+    check(`${label} 访客乙的首页正常可用（能写能提交）`, usableB === true);
+
+    const stA2 = await pageA.evaluate(() => fetch("/api/state").then((r) => r.json()));
+    check(`${label} 访客甲打开乙之后，自己的稿子没被动过`,
+      stA2.state.has_draft === true && stA2.state.version === stA.state.version,
+      JSON.stringify(stA2.state).slice(0, 80));
+
+    check(`${label} 隔离流程没有前端报错`, errors.length === 0, errors.slice(0, 3).join(" | "));
+  } finally {
+    await ctxA.close();
+    await ctxB.close();
+  }
+}
+
 const browser = await chromium.launch({ executablePath: EXE, headless: true });
 fs.mkdirSync(OUT, { recursive: true });
 try {
@@ -287,6 +340,9 @@ try {
 
   // 删除要单独开一个浏览器上下文：它会把会话清空，不能混在主流程里
   await runDeleteFlow(browser, "delete");
+
+  // 隔离也要独立上下文：验证乙看不到甲，甲自己不受影响
+  await runIsolationFlow(browser, "isolation");
 } finally {
   await browser.close();
 }
