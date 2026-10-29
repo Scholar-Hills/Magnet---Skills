@@ -41,7 +41,8 @@
           </div>
           <button class="primary" id="btn-start" type="button">交稿，开始批注</button>
         </div>
-        <p class="hint" id="compose-note">稿子只存在你自己的会话里，不会进入公开示例。</p>
+        <p class="hint" id="compose-note">稿子会交给模型服务读一遍，结果存在这台服务器上，只有你这个浏览器能取回；随时可以删。</p>
+        <p class="hint" id="compose-limits">一次最多 2 万字。交稿和生成都有每小时次数上限，页脚里写着。</p>
         <p class="hint sample-hint" id="sample-hint" hidden>已填入一篇<b>虚构的示例通知</b>，写作目的也一并填好了。点“交稿”走的是真实的批注与校验流程，不是提前写好的结果。</p>
       </div>
 
@@ -174,6 +175,8 @@
 
 <footer class="site-foot">
   <span>红笔改稿 · 学霸山丘技术团队</span>
+  <span class="foot-limits" id="foot-limits"></span>
+  <button class="linkish" id="btn-delete-all" type="button" hidden>删除我存在这里的稿子和批注</button>
 </footer>
 
 <div class="back-jump" id="back-jump" hidden>

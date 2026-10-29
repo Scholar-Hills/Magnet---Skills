@@ -196,8 +196,10 @@
 
     var disclosure = $("#disclosure");
     if (S.model && S.model.configured && !S.model.simulated) {
-      disclosure.innerHTML = "这次会把稿件正文和上面三条标准发送给模型服务生成批注。" +
-        "校验在服务端完成，红笔稿不会外传。";
+      disclosure.innerHTML = "点“开始批注”后，稿子正文和上面三条标准会发给模型服务读一遍。" +
+        "稿子、写作目的和批注都存在这台服务器上，只有当前这个浏览器能取回；" +
+        "想删，点页脚的“删除我存在这里的稿子和批注”，一次删干净。" +
+        "校验在服务端完成，不会再发给别的地方。";
     } else if (S.model && S.model.simulated) {
       disclosure.innerHTML = "<strong>当前是模拟通道。</strong>批注由本地模板生成，不是模型写的，" +
         "只用来跑通“收稿 → 校验 → 出报告”这条链路，不能当作真实批注。";
@@ -946,11 +948,65 @@
     $("#btn-download").dataset.version = "";
   }
 
+  // ───────────────────────────────────── 删除
+  function syncDeleteButton() {
+    var btn = $("#btn-delete-all");
+    var has = !!(S.state && S.state.has_draft);
+    btn.hidden = !has;
+    if (!has) {
+      btn.dataset.confirm = "";
+      btn.classList.remove("is-confirming");
+      btn.textContent = btn.dataset.label || btn.textContent;
+    }
+  }
+
+  function wireDelete() {
+    var btn = $("#btn-delete-all");
+    btn.dataset.label = btn.textContent;
+    var timer = null;
+    btn.addEventListener("click", async function () {
+      if (btn.dataset.confirm !== "1") {
+        btn.dataset.confirm = "1";
+        btn.classList.add("is-confirming");
+        btn.textContent = "再点一次就全删掉，删了找不回来";
+        clearTimeout(timer);
+        timer = setTimeout(function () {
+          btn.dataset.confirm = "";
+          btn.classList.remove("is-confirming");
+          btn.textContent = btn.dataset.label;
+        }, 6000);
+        return;
+      }
+      clearTimeout(timer);
+      btn.disabled = true;
+      btn.textContent = "正在删……";
+      try {
+        await api("/api/session/delete", { method: "POST", body: {} });
+        window.location.reload();
+      } catch (err) {
+        toast(err.message);
+        btn.disabled = false;
+        btn.dataset.confirm = "";
+        btn.classList.remove("is-confirming");
+        btn.textContent = btn.dataset.label;
+      }
+    });
+  }
+
   function absorbState(state) {
     S.state = state || {};
     S.versions = (S.state.versions || []);
     S.currentVersion = S.state.version || (S.view ? S.view.version : 1) || 1;
     S.statusMap = S.state.mark_status || {};
+    syncDeleteButton();
+  }
+
+  function renderLimits(limits) {
+    if (!limits || !limits.draft_chars) return;
+    var text = "一次最多 " + limits.draft_chars + " 字 · 交稿 " + limits.draft_per_hour +
+      " 次/小时 · 生成 " + limits.generate_per_hour + " 次/小时";
+    $("#compose-limits").textContent = text + "。超了会被拒绝，不会悄悄截断。";
+    $("#foot-limits").textContent = "· " + text;
   }
 
   // ───────────────────────────────────── 启动
@@ -960,6 +1016,7 @@
     wireRevise();
     wireResultActions();
     wireBackJump();
+    wireDelete();
     window.addEventListener("resize", function () {
       if (S.view && !$("#view-result").hidden) fitPanes();
     });
@@ -971,6 +1028,7 @@
       S.sample = data.sample || "";
       S.sampleBrief = data.sample_brief || null;
       absorbState(data.state);
+      renderLimits(data.limits);
     } catch (err) {
       toast("服务端没有响应：" + err.message);
       return;
@@ -981,7 +1039,8 @@
     }
     if (S.model && S.model.simulated) {
       $("#sim-chip").hidden = false;
-      $("#compose-note").textContent = "当前是模拟通道：批注由本地模板生成，不是模型读你的稿子写的。";
+      // 追加而不是替换：模拟通道也要让用户看得到「稿子存在哪、怎么删」。
+      $("#compose-note").textContent += " 当前是模拟通道：批注由本地模板生成，不是模型读你的稿子写的。";
     }
 
     var state = S.state || {};

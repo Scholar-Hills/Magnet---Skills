@@ -17,6 +17,7 @@ import mimetypes
 import os
 import re
 import secrets
+import shutil
 import threading
 import time
 import traceback
@@ -77,6 +78,20 @@ def ensure_session_dir(sid):
         with open(meta, "w", encoding="utf-8") as fh:
             json.dump({"created": time.strftime("%Y-%m-%dT%H:%M:%S")}, fh)
     return root
+
+
+def session_has_content(root):
+    """这个会话里到底有没有存过东西（稿件、批注、处理状态）。
+
+    刚建出来的空会话只有 meta.json 和空的 drafts/ 目录。那种情况下点删除
+    不该回答「已经删掉」——它本来就没存过东西，如实说没东西更可信。
+    """
+    for base, _dirs, files in os.walk(root):
+        for name in files:
+            if base == root and name == "meta.json":
+                continue
+            return True
+    return False
 
 
 def session_lock(sid):
@@ -363,6 +378,7 @@ class Handler(BaseHTTPRequestHandler):
     def _send(self, code, body, content_type="application/json; charset=utf-8", extra=None):
         if isinstance(body, str):
             body = body.encode("utf-8")
+        self._drain_body()
         self.send_response(code)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
@@ -375,6 +391,8 @@ class Handler(BaseHTTPRequestHandler):
             secure = "; Secure" if self._is_https() else ""
             self.send_header("Set-Cookie", "%s=%s; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000%s"
                              % (COOKIE, sid, secure))
+        elif getattr(self, "_clear_sid", False):
+            self.send_header("Set-Cookie", "%s=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0" % COOKIE)
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
@@ -394,10 +412,12 @@ class Handler(BaseHTTPRequestHandler):
     def _body(self):
         length = int(self.headers.get("Content-Length") or 0)
         if length <= 0:
+            self._body_read = True
             return {}
         if length > 1_000_000:
             raise ValueError("请求体太大")
         raw = self.rfile.read(length)
+        self._body_read = True
         try:
             data = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
@@ -405,6 +425,26 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(data, dict):
             raise ValueError("请求体应当是一个 JSON 对象")
         return data
+
+    def _drain_body(self):
+        """把没读的请求体读掉，再回响应。
+
+        漏读一个字节，同一条 keep-alive 连接上的下一个请求就会被这些残留字节顶歪：
+        浏览器删完稿子立刻 reload，服务端会读到「{}GET /」，回 501，页面直接白屏。
+        这个坑真的踩过，所以放在 _send 里兜底，而不是指望每个处理函数都记得读。
+        """
+        if getattr(self, "_body_read", False):
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except (TypeError, ValueError):
+            length = 0
+        if length > 0:
+            try:
+                self.rfile.read(length)
+            except Exception:
+                pass
+        self._body_read = True
 
     def _client_ip(self):
         forwarded = self.headers.get("X-Forwarded-For")
@@ -421,6 +461,7 @@ class Handler(BaseHTTPRequestHandler):
         self.do_GET()
 
     def do_GET(self):
+        self._body_read = False
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         query = urllib.parse.parse_qs(parsed.query)
@@ -447,6 +488,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(500, "服务端出了意外错误。")
 
     def do_POST(self):
+        self._body_read = False
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         try:
@@ -458,6 +500,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._generate()
             if path == "/api/marks/status":
                 return self._marks_status()
+            if path == "/api/session/delete":
+                return self._delete_session()
             return self._error(404, "没有这个地址。")
         except ValueError as exc:
             return self._error(400, str(exc))
@@ -518,7 +562,10 @@ class Handler(BaseHTTPRequestHandler):
                        "commit": (manifest.get("commit") or "")[:12]},
             "sample": sample,
             "sample_brief": sample_brief,
-            "limits": {"draft_chars": MAX_DRAFT_CHARS},
+            "limits": {"draft_chars": MAX_DRAFT_CHARS,
+                       "draft_per_hour": RATE["draft"][0],
+                       "generate_per_hour": RATE["generate"][0],
+                       "max_rounds": MAX_ROUNDS},
             "state": self._state_payload(ws),
         })
 
@@ -724,6 +771,38 @@ class Handler(BaseHTTPRequestHandler):
             all_status.pop(str(raw_version), None)
         write_status(root, all_status)
         return self._json(200, {"ok": True, "version": raw_version, "marks": clean})
+
+    # -------------------------------------------------- 删除
+    def _delete_session(self):
+        """把这次访问的全部东西删掉：稿件、写作目的、批注、下载件、处理状态。
+
+        只删当前 cookie 对应的那一个会话目录，别人的目录连路径都拿不到。
+        正在批注的会话先拒绝——删到一半会被后台任务重新写出来。
+        """
+        sid = self._cookie_sid()
+        if not sid:
+            return self._json(200, {"ok": True, "deleted": False, "message": "这里本来就没有存过东西。"})
+        if running_job(sid):
+            return self._error(409, "这一稿正在批注，等它结束再删。")
+        root = session_root(sid)
+        if not os.path.isdir(root):
+            self._clear_sid = True
+            return self._json(200, {"ok": True, "deleted": False, "message": "这里本来就没有存过东西。"})
+        had_content = session_has_content(root)
+        try:
+            shutil.rmtree(root)
+        except OSError as exc:
+            traceback.print_exc()
+            return self._error(500, "删除时出了点问题，稍后再试一次。")
+        with JOBS_LOCK:
+            for job_id in [k for k, v in JOBS.items() if v["sid"] == sid]:
+                JOBS.pop(job_id, None)
+        with SESSION_LOCKS_LOCK:
+            SESSION_LOCKS.pop(sid, None)
+        self._clear_sid = True
+        if not had_content:
+            return self._json(200, {"ok": True, "deleted": False, "message": "这里本来就没有存过东西。"})
+        return self._json(200, {"ok": True, "deleted": True})
 
     # -------------------------------------------------- 报告与下载
     def _report(self, query, download=False):

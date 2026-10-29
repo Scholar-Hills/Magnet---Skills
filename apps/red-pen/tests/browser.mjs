@@ -68,6 +68,21 @@ async function runFlow(page, label, viewport) {
   check(`${label} 首屏渲染`, await page.locator("#view-compose").isVisible());
   check(`${label} 主按钮可见`, await page.locator("#btn-start").isVisible());
   check(`${label} 标题就是应用名`, (await page.locator("#compose-title").innerText()).trim() === "红笔改稿");
+
+  // 提交前就得知道稿子会去哪儿、存在哪儿、怎么删
+  const privacyNote = await page.locator("#compose-note").innerText();
+  check(`${label} 提交前说明稿子会交给模型读`, /模型/.test(privacyNote), privacyNote.slice(0, 60));
+  check(`${label} 提交前说明存在哪里`, /存在/.test(privacyNote), privacyNote.slice(0, 80));
+  check(`${label} 提交前说明能删掉`, /删/.test(privacyNote), privacyNote.slice(0, 80));
+  const limitsText = await page.locator("#compose-limits").innerText();
+  check(`${label} 首页写明长度和次数上限`, /\d{3,}/.test(limitsText) && /小时/.test(limitsText),
+    limitsText.slice(0, 80));
+  // 在线版不能沿用本机脚本那套「全部不联网」的说法
+  const bodyText = await page.locator("body").innerText();
+  check(`${label} 没有沿用「不联网」的说法`, !/不联网|离线运行/.test(bodyText));
+  check(`${label} 不把目录、JSON、哈希这些实现细节摆给用户看`,
+    !/\.json|sha256|命令行|哈希/i.test(bodyText), bodyText.slice(0, 120));
+
   // 首屏要一眼看到输入框和提交按钮，不用往下滚
   const foldBox = await page.locator("#btn-start").boundingBox();
   check(`${label} 提交按钮在首屏内`, !!foldBox && foldBox.y + foldBox.height <= viewport.height,
@@ -210,6 +225,48 @@ async function runFlow(page, label, viewport) {
   check(`${label} 没有前端报错`, errors.length === 0, errors.slice(0, 3).join(" | "));
 }
 
+async function runDeleteFlow(browser, label) {
+  const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  const page = await ctx.newPage();
+  const errors = [];
+  page.on("pageerror", (err) => errors.push(String(err)));
+  try {
+    await page.goto(BASE + "/", { waitUntil: "networkidle" });
+    check(`${label} 还没交稿时没有删除入口`, !(await page.locator("#btn-delete-all").isVisible()));
+
+    await page.locator("#btn-sample").click();
+    await page.locator("#view-brief").waitFor({ state: "visible" });
+    await page.locator("#btn-generate").click();
+    await page.locator("#view-result").waitFor({ state: "visible", timeout: 90000 });
+
+    const btn = page.locator("#btn-delete-all");
+    check(`${label} 存过稿子后页脚出现删除入口`, await btn.isVisible());
+
+    // 第一次点只是确认，不能真的删
+    await btn.click();
+    await page.waitForTimeout(300);
+    check(`${label} 第一次点只问一句`, /再点一次/.test(await btn.innerText()), await btn.innerText());
+    check(`${label} 第一次点之后稿子还在`, await page.locator("#view-result").isVisible());
+    check(`${label} 第一次点之后还能下载`, await page.locator("#btn-download").isVisible());
+
+    // 第二次点才真删，删完回到空白首页
+    await btn.click();
+    await page.locator("#view-compose").waitFor({ state: "visible", timeout: 30000 });
+    check(`${label} 删完回到空白首页`, await page.locator("#view-compose").isVisible());
+    check(`${label} 删完输入框是空的`, (await page.locator("#draft-input").inputValue()).trim() === "",
+      (await page.locator("#draft-input").inputValue()).slice(0, 40));
+    check(`${label} 删完页脚不再显示删除入口`, !(await page.locator("#btn-delete-all").isVisible()));
+
+    await page.reload({ waitUntil: "networkidle" });
+    await page.waitForTimeout(500);
+    check(`${label} 刷新后仍是空白（凭证已清）`, await page.locator("#view-compose").isVisible());
+    check(`${label} 删除流程没有前端报错`, errors.length === 0, errors.slice(0, 3).join(" | "));
+    await page.screenshot({ path: path.join(OUT, `${label}-7-deleted.png`) });
+  } finally {
+    await ctx.close();
+  }
+}
+
 const browser = await chromium.launch({ executablePath: EXE, headless: true });
 fs.mkdirSync(OUT, { recursive: true });
 try {
@@ -227,6 +284,9 @@ try {
   const pageB = await mobile.newPage();
   await runFlow(pageB, "mobile-390", { width: 390, height: 844 });
   await mobile.close();
+
+  // 删除要单独开一个浏览器上下文：它会把会话清空，不能混在主流程里
+  await runDeleteFlow(browser, "delete");
 } finally {
   await browser.close();
 }

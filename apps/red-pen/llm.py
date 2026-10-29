@@ -18,6 +18,7 @@ import json
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -351,6 +352,9 @@ def generate(context, feedback=None, raw_draft=None):
         fault = os.environ.get("REDPEN_FAULT") or None
         if fault == "llm_error":
             raise LLMError("network", "（故障注入）模拟模型调用失败。")
+        if fault == "slow":
+            # 测试用故障注入：把一次调用拖长，用来验证「正在批注时不许删」这类并发保护。
+            time.sleep(float(os.environ.get("REDPEN_FAULT_SECONDS") or "4"))
         ctx = dict(context)
         ctx["_raw"] = raw_draft
         marks = _mock_marks(ctx, fault)

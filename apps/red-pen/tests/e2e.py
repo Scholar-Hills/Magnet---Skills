@@ -10,6 +10,7 @@
     python3 tests/e2e.py
 """
 
+import http.client
 import http.cookiejar
 import json
 import os
@@ -405,6 +406,242 @@ def test_versions_and_status(base_env):
         shutil.rmtree(data, ignore_errors=True)
 
 
+def test_delete(base_env):
+    """删除：只删自己这一份，删干净，cookie 清掉，别人的稿子碰不到。"""
+    data = tempfile.mkdtemp(prefix="rp-data-")
+    server = Server(data, base_env)
+    client = Client(server.base)
+    try:
+        client.call("/api/draft", {"text": sample_text()})
+        client.call("/api/brief", {"audience": "家长", "purpose": "知道改期", "worries": []})
+        status, gen = client.call("/api/generate", {"request_id": "del-1"})
+        job = wait_job(client, gen["job"]["id"]) if status == 200 else {}
+        check("删除用例：先批出一版", job.get("status") == "done",
+              json.dumps(job.get("error"), ensure_ascii=False)[:200])
+
+        sid = client.cookie()
+        root = os.path.join(data, "sessions", sid or "")
+        check("删除前会话目录在", bool(sid) and os.path.isdir(root), root)
+        check("删除前能下载", client.raw("/api/download?version=1")[0] == 200)
+
+        # 别人点删除，只能删自己那份，碰不到这一份
+        other = Client(server.base)
+        status, other_del = other.call("/api/session/delete", {})
+        check("别的访客点删除只清自己那一份",
+              status == 200 and other_del.get("deleted") is False,
+              json.dumps(other_del, ensure_ascii=False)[:160])
+        check("别人删完之后这份稿子还在",
+              os.path.isdir(root) and client.raw("/api/download?version=1")[0] == 200)
+
+        status, gone = client.call("/api/session/delete", {})
+        check("能删掉自己存的稿子和批注", status == 200 and gone.get("deleted") is True,
+              json.dumps(gone, ensure_ascii=False)[:160])
+        check("删完会话目录真的没了", not os.path.exists(root), root)
+        check("删完浏览器那边的凭证也清掉", client.cookie() is None, str(client.cookie()))
+
+        status, after = client.call("/api/state")
+        check("删完回到空白状态", after.get("state", {}).get("has_draft") is False,
+              json.dumps(after.get("state"), ensure_ascii=False)[:160])
+        check("删完下载不到旧红笔稿", client.raw("/api/download?version=1")[0] == 404)
+        status, _v = client.call("/api/version?n=1")
+        check("删完旧版本也取不到", status == 404, str(status))
+
+        status, again = client.call("/api/session/delete", {})
+        check("重复点删除不报错", status == 200 and again.get("deleted") is False,
+              json.dumps(again, ensure_ascii=False)[:160])
+    finally:
+        server.stop()
+        shutil.rmtree(data, ignore_errors=True)
+
+
+def test_delete_while_running(base_env):
+    """批注跑到一半不许删——否则后台任务会把目录重新写出来；顺带验重复提交不建第二个任务。"""
+    data = tempfile.mkdtemp(prefix="rp-data-")
+    env = dict(base_env)
+    env["REDPEN_FAULT"] = "slow"
+    env["REDPEN_FAULT_SECONDS"] = "4"
+    server = Server(data, env)
+    client = Client(server.base)
+    try:
+        client.call("/api/draft", {"text": sample_text()})
+        client.call("/api/brief", {"audience": "家长", "purpose": "知道改期", "worries": []})
+        status, gen = client.call("/api/generate", {"request_id": "busy-1"})
+        check("批注中：任务已开始", status == 200 and gen.get("job", {}).get("status") == "running",
+              json.dumps(gen, ensure_ascii=False)[:160])
+
+        # 连点两下提交：同一个 request_id 还是同一个任务，不会多跑一遍模型
+        status, dup_same = client.call("/api/generate", {"request_id": "busy-1"})
+        check("连点提交（同一 request_id）复用同一个任务",
+              status == 200 and dup_same.get("job", {}).get("id") == gen.get("job", {}).get("id"),
+              json.dumps(dup_same, ensure_ascii=False)[:160])
+        status, dup_other = client.call("/api/generate", {"request_id": "busy-2"})
+        check("批注中再点一次不会另起一个任务",
+              status == 200 and dup_other.get("reused") is True
+              and dup_other.get("job", {}).get("id") == gen.get("job", {}).get("id"),
+              json.dumps(dup_other, ensure_ascii=False)[:160])
+
+        status, refused = client.call("/api/session/delete", {})
+        check("批注中删除被拒（409）", status == 409, str(status))
+        check("拒绝时说明了原因", "正在批注" in (refused.get("message") or ""),
+              (refused.get("message") or "")[:120])
+
+        job = wait_job(client, gen["job"]["id"])
+        check("拒绝删除没有打断这次批注", job.get("status") == "done",
+              json.dumps(job.get("error"), ensure_ascii=False)[:200])
+        check("批注结束后稿子还在", client.raw("/api/download?version=1")[0] == 200)
+
+        status, ok = client.call("/api/session/delete", {})
+        check("批注结束后就能删了", status == 200 and ok.get("deleted") is True,
+              json.dumps(ok, ensure_ascii=False)[:160])
+    finally:
+        server.stop()
+        shutil.rmtree(data, ignore_errors=True)
+
+
+def test_failed_retry_keeps_previous(base_env):
+    """第二版批失败：输入还在，第一版那次成功的批注也还在，能继续看。"""
+    data = tempfile.mkdtemp(prefix="rp-data-")
+    first = Server(data, base_env)
+    sid = None
+    try:
+        client = Client(first.base)
+        client.call("/api/draft", {"text": sample_text()})
+        client.call("/api/brief", {"audience": "家长", "purpose": "知道改期", "worries": []})
+        status, gen = client.call("/api/generate", {"request_id": "keep-1"})
+        job = wait_job(client, gen["job"]["id"]) if status == 200 else {}
+        check("保留用例：第 1 版先成功", job.get("status") == "done",
+              json.dumps(job.get("error"), ensure_ascii=False)[:200])
+        sid = client.cookie()
+    finally:
+        first.stop()
+
+    revised = sample_text().replace("我们也很无奈，希望各位家长理解",
+                                    "具体安排由区里统一确定，改期不是学校单方面的决定")
+    broken_env = dict(base_env)
+    broken_env["REDPEN_FAULT"] = "llm_error"
+    second = Server(data, broken_env)
+    try:
+        client = Client(second.base)
+        client.jar.set_cookie(http.cookiejar.Cookie(
+            version=0, name="rp_sid", value=sid or "", port=None, port_specified=False,
+            domain="127.0.0.1", domain_specified=False, domain_initial_dot=False,
+            path="/", path_specified=True, secure=False, expires=None, discard=True,
+            comment=None, comment_url=None, rest={}, rfc2109=False))
+        status, draft2 = client.call("/api/draft", {"text": revised})
+        check("第二版照样收得进来", status == 200 and draft2.get("version") == 2,
+              json.dumps(draft2, ensure_ascii=False)[:160])
+        status, gen2 = client.call("/api/generate", {"request_id": "keep-2"})
+        job2 = wait_job(client, gen2["job"]["id"]) if status == 200 else {}
+        check("第二版批注失败", job2.get("status") == "failed", str(job2.get("status")))
+        check("失败时没有覆盖第 1 版的红笔稿", client.raw("/api/download?version=1")[0] == 200)
+
+        status, state = client.call("/api/state")
+        versions = state.get("state", {}).get("versions") or []
+        check("版本关系仍在：两版都列着",
+              [v["version"] for v in versions] == [1, 2],
+              json.dumps(versions, ensure_ascii=False)[:200])
+        check("第 1 版标着「有红笔稿」、第 2 版标着没有",
+              versions and versions[0].get("has_review") is True
+              and versions[1].get("has_review") is False,
+              json.dumps(versions, ensure_ascii=False)[:200])
+        check("失败后第二版的稿子还在", state.get("state", {}).get("has_draft") is True)
+        check("失败后写作目的还在", bool((state.get("state", {}).get("brief") or {}).get("audience")))
+        status, one = client.call("/api/version?n=1")
+        check("失败后第 1 版的批注还能打开", status == 200 and (one.get("view") or {}).get("version") == 1,
+              str(status))
+    finally:
+        second.stop()
+
+    third = Server(data, base_env)
+    try:
+        client = Client(third.base)
+        client.jar.set_cookie(http.cookiejar.Cookie(
+            version=0, name="rp_sid", value=sid or "", port=None, port_specified=False,
+            domain="127.0.0.1", domain_specified=False, domain_initial_dot=False,
+            path="/", path_specified=True, secure=False, expires=None, discard=True,
+            comment=None, comment_url=None, rest={}, rfc2109=False))
+        status, gen3 = client.call("/api/generate", {"request_id": "keep-3"})
+        job3 = wait_job(client, gen3["job"]["id"]) if status == 200 else {}
+        check("换个正常服务重试，第二版能批出来", job3.get("status") == "done",
+              json.dumps(job3.get("error"), ensure_ascii=False)[:200])
+        check("重试成功后第 1 版仍然能看", client.raw("/api/download?version=1")[0] == 200)
+    finally:
+        third.stop()
+        shutil.rmtree(data, ignore_errors=True)
+
+
+def test_limits(base_env):
+    """长度和调用次数上限要写在首页能看到的地方，并且真的拦得住。"""
+    data = tempfile.mkdtemp(prefix="rp-data-")
+    server = Server(data, base_env)
+    client = Client(server.base)
+    try:
+        status, boot = client.call("/api/bootstrap")
+        limits = boot.get("limits") or {}
+        check("首页拿到了限额说明",
+              status == 200 and limits.get("draft_chars") == 20000
+              and limits.get("generate_per_hour") == 10 and limits.get("max_rounds") == 3,
+              json.dumps(limits, ensure_ascii=False)[:200])
+
+        client.call("/api/draft", {"text": sample_text()})
+        status, too_long = client.call("/api/brief", {"audience": "家长" * 200, "purpose": "知道改期"})
+        check("写作目的过长被拒（400）", status == 400, str(status))
+
+        # 每小时 30 次交稿上限：上面已经用掉 1 次，再交 29 次都该过，第 31 次才被挡下
+        codes = [client.call("/api/draft", {"text": sample_text() + "\n备注 %d" % i})[0]
+                 for i in range(30)]
+        check("用满上限之前都正常", all(code == 200 for code in codes[:29]), str(codes))
+        check("交稿次数到上限后被挡下（429）", codes[-1] == 429, "第 31 次 %s" % codes[-1])
+        status, state = client.call("/api/state")
+        check("被挡下的那次没有动到已有稿件",
+              state.get("state", {}).get("has_draft") is True)
+    finally:
+        server.stop()
+        shutil.rmtree(data, ignore_errors=True)
+
+
+def test_keepalive_after_post(base_env):
+    """POST 之后同一条连接还要能用。
+
+    这条来自真踩过的坑：删除接口不读请求体，`{}` 留在连接里，浏览器紧接着
+    reload 时服务端读到「{}GET /」，回 501，页面白屏。用 http.client 手工复用
+    同一条连接，才能测出这种字节层面的错位——urllib 每次都新建连接，测不出来。
+    """
+    data = tempfile.mkdtemp(prefix="rp-data-")
+    server = Server(data, base_env)
+    conn = http.client.HTTPConnection("127.0.0.1", server.port, timeout=15)
+    try:
+        def post(path, payload):
+            raw = json.dumps(payload).encode("utf-8")
+            conn.request("POST", path, body=raw,
+                         headers={"Content-Type": "application/json",
+                                  "Content-Length": str(len(raw))})
+            resp = conn.getresponse()
+            body = resp.read()
+            return resp.status, body
+
+        status, _ = post("/api/draft", {"text": sample_text()})
+        check("长连接用例：交稿成功", status == 200, str(status))
+
+        status, _ = post("/api/session/delete", {})
+        check("长连接用例：删除成功", status == 200, str(status))
+
+        conn.request("GET", "/")
+        resp = conn.getresponse()
+        body = resp.read()
+        check("POST 之后同一条连接还能取首页（不是 501）", resp.status == 200,
+              "status=%s body=%s" % (resp.status, body[:80]))
+        check("取回来的确实是首页", b"<html" in body.lower() and b"red-pen" in body.lower()
+              or "红笔改稿".encode("utf-8") in body)
+
+        status, _ = post("/api/draft", {"text": sample_text()})
+        check("同一条连接上还能继续交稿", status == 200, str(status))
+    finally:
+        conn.close()
+        server.stop()
+        shutil.rmtree(data, ignore_errors=True)
+
+
 def test_unconfigured_model():
     """没有模型配置时如实报错，不伪造批注。"""
     data = tempfile.mkdtemp(prefix="rp-data-")
@@ -610,6 +847,11 @@ def main():
     test_shape_failure(base_env)
     test_llm_failure_then_retry(base_env)
     test_versions_and_status(base_env)
+    test_delete(base_env)
+    test_delete_while_running(base_env)
+    test_failed_retry_keeps_previous(base_env)
+    test_limits(base_env)
+    test_keepalive_after_post(base_env)
     test_unconfigured_model()
 
     failed = [row for row in RESULTS if not row[1]]

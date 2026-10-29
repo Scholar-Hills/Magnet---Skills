@@ -950,3 +950,30 @@ textarea:focus {
   .step { white-space: nowrap; padding-left: 10px; }
   .step::before { width: 5px; height: 5px; }
 }
+
+/* 页脚：署名、额度说明、删除入口 */
+.site-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+.foot-limits { color: var(--ink-3); }
+.linkish {
+  background: none;
+  border: 0;
+  padding: 0;
+  font: inherit;
+  color: var(--ink-3);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+.linkish:hover { color: var(--red-ink); }
+.linkish.is-confirming {
+  color: var(--red-ink);
+  font-weight: 600;
+  text-decoration: none;
+}
+.linkish[hidden] { display: none; }
+.linkish:disabled { cursor: default; opacity: .6; }
