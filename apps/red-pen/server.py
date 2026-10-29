@@ -179,8 +179,8 @@ def run_job(job, ws):
             set_stage(job, 2, "failed", "第 %d 轮没过：%d 处不合格" % (attempt, len(review["errors"])))
             if attempt == MAX_ROUNDS:
                 raise JobFailure(
-                    "校验没有通过（试了 %d 轮）。校验器的原话在下面，稿件和写作目的都保留着，可以直接重试。"
-                    % MAX_ROUNDS,
+                    "自动重写了两次，还是没过校验。卡住的地方在下面，稿子和写作目的都保留着，"
+                    "可以直接重试，也可以回去把写作目的说细一点。",
                     errors=review["errors"], warnings=review["warnings"])
             feedback = "\n".join("- %s" % line for line in review["errors"][:12])
             set_stage(job, 2, "pending", "退回重写")
@@ -264,6 +264,77 @@ def build_view(ws, record):
         "anchored_count": vm["anchored_count"],
         "brief": ctx["brief"],
     }
+
+
+# ---------------------------------------------------------------- 版本与处理状态
+
+def versions_of(ws):
+    """每一版有没有红笔稿。当前版在 draft 目录里，旧版在 history/vN/。"""
+    out = []
+    if not ws.exists():
+        return out
+    current = ws.version()
+    for version in range(1, current + 1):
+        if version == current:
+            record = ws.record()
+            has_review = bool(record) and os.path.isfile(ws.report_path())
+        else:
+            record = ws.archived_record(version)
+            has_review = os.path.isfile(ws.report_path(version))
+        out.append({
+            "version": version,
+            "current": version == current,
+            "has_review": has_review,
+            "at": (record or {}).get("at"),
+        })
+    return out
+
+
+def archived_view(ws, version):
+    """旧版的红笔稿视图。坐标来自那一版自己的 draft 与 marks，不借用当前版。"""
+    record = ws.archived_record(version)
+    raw = ws.archived_draft(version)
+    if not record or raw is None:
+        return None
+    vm = engine_bridge.view_model(raw, record)
+    return {
+        "version": version,
+        "at": record.get("at"),
+        "anchored_ratio": record.get("anchored_ratio") or 0.0,
+        "counts": record.get("level_counts") or {},
+        "blocks": vm["blocks"],
+        "marks": vm["marks"],
+        "unlocated": vm["unlocated"],
+        "priority": vm["priority"],
+        "total": vm["total"],
+        "anchored_count": vm["anchored_count"],
+        "brief": ws.read_brief() or {},
+        "archived": True,
+    }
+
+
+STATUS_FILE = "marks-status.json"
+STATUS_VALUES = ("", "done", "keep", "later")
+
+
+def read_status(root):
+    path = os.path.join(root, STATUS_FILE)
+    if not os.path.isfile(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def write_status(root, data):
+    path = os.path.join(root, STATUS_FILE)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
 
 
 # ---------------------------------------------------------------- HTTP
@@ -364,6 +435,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._state()
             if path == "/api/job":
                 return self._job(query)
+            if path == "/api/version":
+                return self._version(query)
             if path in ("/api/report", "/api/download"):
                 return self._report(query, download=path.endswith("download"))
             if path == "/healthz":
@@ -383,6 +456,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._brief()
             if path == "/api/generate":
                 return self._generate()
+            if path == "/api/marks/status":
+                return self._marks_status()
             return self._error(404, "没有这个地址。")
         except ValueError as exc:
             return self._error(400, str(exc))
@@ -423,6 +498,14 @@ class Handler(BaseHTTPRequestHandler):
         if os.path.isfile(sample_path):
             with open(sample_path, "r", encoding="utf-8") as fh:
                 sample = fh.read()
+        sample_brief = {}
+        brief_path = os.path.join(STATIC_DIR, "sample-brief.json")
+        if os.path.isfile(brief_path):
+            try:
+                with open(brief_path, "r", encoding="utf-8") as fh:
+                    sample_brief = json.load(fh)
+            except Exception:
+                sample_brief = {}
         manifest = {}
         mpath = os.path.join(APP_DIR, "engine", "MANIFEST.json")
         if os.path.isfile(mpath):
@@ -434,12 +517,13 @@ class Handler(BaseHTTPRequestHandler):
             "engine": {"ready": engine_bridge.engine_ready(),
                        "commit": (manifest.get("commit") or "")[:12]},
             "sample": sample,
+            "sample_brief": sample_brief,
             "limits": {"draft_chars": MAX_DRAFT_CHARS},
             "state": self._state_payload(ws),
         })
 
     def _state_payload(self, ws):
-        payload = {"has_draft": False, "version": 0}
+        payload = {"has_draft": False, "version": 0, "versions": [], "mark_status": {}}
         if not ws.exists():
             return payload
         raw = ws.raw_draft()
@@ -450,6 +534,8 @@ class Handler(BaseHTTPRequestHandler):
             "chars": len(raw or ""),
             "raw": raw or "",
             "brief": brief,
+            "versions": versions_of(ws),
+            "mark_status": read_status(ws.root),
         })
         record = ws.record()
         if record and raw is not None:
@@ -587,6 +673,57 @@ class Handler(BaseHTTPRequestHandler):
             job["status"] = "failed"
             job["error"] = {"message": "这个任务超时了，输入还在，可以重试。", "errors": [], "warnings": []}
         return self._json(200, {"ok": True, "job": public_job(job)})
+
+    # -------------------------------------------------- 旧版视图与处理状态
+    def _version(self, query):
+        _sid, _root, ws = self._ws()
+        raw_version = (query.get("n") or [""])[0]
+        if not raw_version.isdigit():
+            return self._error(400, "版本号不对。")
+        version = int(raw_version)
+        if not ws.exists() or version < 1 or version > ws.version():
+            return self._error(404, "没有这一版。")
+        try:
+            if version == ws.version():
+                record = ws.record()
+                view = build_view(ws, record) if record else None
+            else:
+                view = archived_view(ws, version)
+        except Exception:
+            traceback.print_exc()
+            return self._error(500, "这一版的批注暂时打不开。")
+        if view is None:
+            return self._error(404, "这一版还没有通过校验的批注。")
+        return self._json(200, {"ok": True, "view": view,
+                                "mark_status": read_status(ws.root).get(str(version), {})})
+
+    def _marks_status(self):
+        """用户自己标的「改过了／不打算改」——只存会话，不写进引擎的 marks.json。"""
+        data = self._body()
+        raw_version = data.get("version")
+        marks = data.get("marks")
+        if not isinstance(raw_version, int) or raw_version < 1:
+            raise ValueError("缺少版本号。")
+        if not isinstance(marks, dict):
+            raise ValueError("marks 应当是一个对象。")
+        _sid, root, ws = self._ws()
+        if not ws.exists() or raw_version > ws.version():
+            return self._error(404, "没有这一版。")
+        clean = {}
+        for key, value in marks.items():
+            if not str(key).isdigit():
+                continue
+            if value not in STATUS_VALUES:
+                continue
+            if value:
+                clean[str(key)] = value
+        all_status = read_status(root)
+        if clean:
+            all_status[str(raw_version)] = clean
+        else:
+            all_status.pop(str(raw_version), None)
+        write_status(root, all_status)
+        return self._json(200, {"ok": True, "version": raw_version, "marks": clean})
 
     # -------------------------------------------------- 报告与下载
     def _report(self, query, download=False):

@@ -67,19 +67,39 @@ async function runFlow(page, label, viewport) {
   await page.goto(BASE + "/", { waitUntil: "networkidle" });
   check(`${label} 首屏渲染`, await page.locator("#view-compose").isVisible());
   check(`${label} 主按钮可见`, await page.locator("#btn-start").isVisible());
+  check(`${label} 标题就是应用名`, (await page.locator("#compose-title").innerText()).trim() === "红笔改稿");
+  // 首屏要一眼看到输入框和提交按钮，不用往下滚
+  const foldBox = await page.locator("#btn-start").boundingBox();
+  check(`${label} 提交按钮在首屏内`, !!foldBox && foldBox.y + foldBox.height <= viewport.height,
+    foldBox ? `y=${Math.round(foldBox.y + foldBox.height)} / ${viewport.height}` : "找不到按钮");
   await page.screenshot({ path: path.join(OUT, `${label}-1-compose.png`), fullPage: true });
 
+  // 试用示例：稿件和写作目的一次填好，直接停在确认页
   await page.locator("#btn-sample").click();
+  await page.locator("#view-brief").waitFor({ state: "visible" });
   const filled = await page.locator("#draft-input").inputValue();
-  check(`${label} 示例填入表单（不是预置结果）`, filled.includes("家长开放日"));
-  check(`${label} 示例标注为合成内容`, await page.locator("#sample-hint").isVisible());
+  check(`${label} 示例填入稿件（不是预置结果）`, filled.includes("家长开放日"));
+  check(`${label} 示例标注为虚构内容`, await page.locator("#sample-tag").isVisible());
+  check(`${label} 示例连写作目的一起填好`,
+    (await page.locator("#q-audience").inputValue()).includes("家长"),
+    await page.locator("#q-audience").inputValue());
+
+  await page.locator("#btn-back-compose").click();
+  await page.locator("#view-compose").waitFor({ state: "visible" });
 
   await page.locator("#btn-start").click();
   await page.locator("#view-brief").waitFor({ state: "visible" });
-  check(`${label} 进入确认目的`, await page.locator("#view-brief").isVisible());
+  check(`${label} 进入说明写作目的`, await page.locator("#view-brief").isVisible());
+  check(`${label} 三个问题在同一屏`, await page.locator("#q-audience").isVisible()
+    && await page.locator("#q-purpose").isVisible() && await page.locator("#q-worries").isVisible());
   await page.fill("#q-audience", "小学生家长，多数在通勤路上用手机读");
   await page.fill("#q-purpose", "读完知道改到哪天、要怎么回复");
   await page.fill("#q-worries", "像在推卸责任、截止日期说不清");
+
+  // 按通用标准：要说明缺少具体场景时有些意见可能不适用
+  await page.locator("#q-generic").check();
+  check(`${label} 按通用标准时说明代价`, await page.locator("#generic-note").isVisible());
+  await page.locator("#q-generic").uncheck();
   await page.screenshot({ path: path.join(OUT, `${label}-2-brief.png`), fullPage: true });
 
   await page.locator("#btn-generate").click();
@@ -87,9 +107,12 @@ async function runFlow(page, label, viewport) {
   check(`${label} 走到红笔稿`, await page.locator("#view-result").isVisible());
 
   await page.waitForTimeout(600);
-  await page.waitForTimeout(600);
   const meta = await page.locator("#result-meta").innerText();
-  check(`${label} 结果头显示版本与锚定率`, /第\s*1\s*版/.test(meta) && /钉住/.test(meta), meta);
+  check(`${label} 结果头显示版本与条数`, /第\s*1\s*版/.test(meta) && /条批注/.test(meta), meta);
+  check(`${label} 校验数字收进可展开的详情`, await page.locator("#checks").count() === 1
+    && !(await page.locator("#checks").evaluate((n) => n.open)));
+  const metaText = await page.locator("#result-meta").innerText();
+  check(`${label} 阅读位置不出现锚定率数字`, !/锚定率|%/.test(metaText), metaText);
 
   const desktopView = viewport.width >= 900;
   const draftPane = desktopView ? "#draft-pane" : "#flow-pane";
@@ -157,7 +180,32 @@ async function runFlow(page, label, viewport) {
   const meta2 = await page.locator("#result-meta").innerText();
   check(`${label} 第二版生成成功`, /第\s*2\s*版/.test(meta2), meta2);
   check(`${label} 显示与上一版的比较`, await page.locator("#compare").isVisible());
+  const compareText = await page.locator("#compare-list").innerText();
+  check(`${label} 对比说清还能找到几条`, /还能找到/.test(compareText), compareText.slice(0, 120));
+  check(`${label} 对比说清新增几条`, /新写了/.test(compareText), compareText.slice(0, 120));
   await page.screenshot({ path: path.join(OUT, `${label}-5-v2.png`) });
+
+  // 旧版仍可查看
+  check(`${label} 有版本切换`, await page.locator("#version-select").isVisible());
+  await page.selectOption("#version-select", "1");
+  await page.waitForTimeout(800);
+  const meta1 = await page.locator("#result-meta").innerText();
+  check(`${label} 能翻回第 1 版`, /第\s*1\s*版/.test(meta1), meta1);
+  check(`${label} 看旧版时说明这是旧稿`, await page.locator("#old-banner").isVisible());
+  await page.screenshot({ path: path.join(OUT, `${label}-6-old.png`) });
+  await page.selectOption("#version-select", "2");
+  await page.waitForTimeout(800);
+
+  // 自己标的处理状态要能存下来
+  const chip = page.locator(`${cardPane} .card .status-chip`).nth(1);
+  await chip.click();
+  await page.waitForTimeout(500);
+  const pressed = await page.locator(`${cardPane} .card .status-chip.is-on`).count();
+  check(`${label} 能标记自己改过了`, pressed >= 1, `on=${pressed}`);
+  await page.reload({ waitUntil: "networkidle" });
+  await page.locator("#view-result").waitFor({ state: "visible", timeout: 20000 });
+  const kept = await page.locator(`${cardPane} .card .status-chip.is-on`).count();
+  check(`${label} 处理状态刷新后还在`, kept >= 1, `on=${kept}`);
 
   check(`${label} 没有前端报错`, errors.length === 0, errors.slice(0, 3).join(" | "));
 }

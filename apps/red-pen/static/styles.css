@@ -115,7 +115,7 @@ main { display: block; }
 .compose-wrap {
   max-width: 680px;
   margin: 0 auto;
-  padding: 56px 24px 96px;
+  padding: 34px 24px 96px;
 }
 .compose-wrap.narrow { max-width: 560px; padding-top: 72px; }
 .view.wide {
@@ -126,7 +126,7 @@ main { display: block; }
 
 h1 {
   font-family: var(--serif);
-  font-size: clamp(28px, 4.4vw, 42px);
+  font-size: clamp(26px, 3.4vw, 34px);
   font-weight: 600;
   line-height: 1.34;
   letter-spacing: .01em;
@@ -168,7 +168,7 @@ h3 {
 }
 
 /* ───────────────────────────── 交稿 */
-.compose { margin-top: 40px; }
+.compose { margin-top: 22px; }
 .field-label {
   display: block;
   font-size: 13.5px;
@@ -249,7 +249,7 @@ textarea:focus {
 
 .promise {
   list-style: none;
-  margin: 56px 0 0;
+  margin: 30px 0 0;
   padding: 0;
   border-top: 1px solid var(--rule);
 }
@@ -275,7 +275,7 @@ textarea:focus {
 .recap {
   border-left: 2px solid var(--rule-strong);
   padding-left: 16px;
-  margin-bottom: 44px;
+  margin-bottom: 32px;
 }
 .recap-label {
   font-size: 12px;
@@ -753,4 +753,200 @@ textarea:focus {
   .priority { padding: 16px 16px 6px; }
   .submit-row { flex-direction: column; align-items: stretch; }
   .submit-row .primary { width: 100%; }
+}
+
+/* ───────────────────────────── 结果页补充 */
+.result-heading { min-width: 0; }
+.result-sub {
+  margin: 6px 0 0;
+  font-size: 13px;
+  line-height: 1.7;
+  color: var(--ink-2);
+}
+.version-pick {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--ink-3);
+}
+.version-pick[hidden] { display: none; }
+.version-pick select {
+  font-family: inherit;
+  font-size: 13px;
+  color: var(--ink);
+  background: var(--paper-card);
+  border: 1px solid var(--rule-strong);
+  border-radius: 2px;
+  padding: 7px 9px;
+  min-height: 36px;
+}
+.banner.note {
+  border-color: var(--rule-strong);
+  background: var(--paper-raise);
+  color: var(--ink-2);
+}
+.banner .ghost.small { margin-left: 4px; }
+
+/* 校验数字收在这里，不挤占读批注的位置 */
+.checks {
+  margin-top: 44px;
+  padding-top: 20px;
+  border-top: 1px solid var(--rule);
+}
+.checks > summary {
+  cursor: pointer;
+  font-size: 13px;
+  color: var(--ink-2);
+  padding: 4px 0;
+  list-style: none;
+}
+.checks > summary::-webkit-details-marker { display: none; }
+.checks > summary::before {
+  content: "＋";
+  display: inline-block;
+  width: 1.2em;
+  color: var(--red);
+  font-size: 12px;
+}
+.checks[open] > summary::before { content: "－"; }
+.checks > summary:hover { color: var(--ink); }
+.checks-body { padding: 12px 0 4px 1.2em; }
+.checks-grid {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 4px 18px;
+  margin: 0 0 14px;
+  font-size: 13px;
+  line-height: 1.7;
+}
+.checks-grid dt { color: var(--ink-3); }
+.checks-grid dd { margin: 0; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.checks-label {
+  margin: 14px 0 6px;
+  font-size: 12px;
+  letter-spacing: .06em;
+  color: var(--ink-3);
+}
+.stats-list, .err-list, .warn-list {
+  margin: 0 0 6px;
+  padding-left: 16px;
+  font-size: 12.5px;
+  line-height: 1.85;
+  color: var(--ink-2);
+}
+.err-list li { color: var(--red-ink); }
+.warn-list li { color: #6a5416; }
+
+/* 用户自己的处理状态 */
+.status-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--rule);
+}
+.status-chip {
+  font-size: 12px;
+  line-height: 1;
+  padding: 6px 9px;
+  min-height: 28px;
+  color: var(--ink-3);
+  background: transparent;
+  border: 1px solid var(--rule);
+  border-radius: 999px;
+  cursor: pointer;
+}
+.status-chip:hover { border-color: var(--ink-3); color: var(--ink-2); }
+.status-chip.is-on {
+  color: var(--paper-card);
+  background: var(--ink-2);
+  border-color: var(--ink-2);
+}
+.card.status-done { opacity: .72; }
+.card.status-done .note { text-decoration: line-through; text-decoration-color: var(--rule-strong); }
+.card.status-keep .quote { opacity: .7; }
+
+/* 版本对比的三格摘要 */
+.compare-sum {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 0 14px !important;
+  border-bottom: 1px dashed var(--rule);
+}
+.compare-cell {
+  font-size: 12.5px;
+  line-height: 1.6;
+  padding: 5px 10px;
+  border-radius: 999px;
+  background: var(--paper-raise);
+  color: var(--ink-2);
+}
+.compare-cell.warn-cell { background: var(--red-wash); color: var(--red-ink); }
+.compare li.is-item {
+  padding-left: 16px;
+  position: relative;
+  color: var(--ink-2);
+}
+.compare li.is-item::before {
+  content: "";
+  position: absolute;
+  left: 2px;
+  top: 1.05em;
+  width: 6px;
+  height: 1px;
+  background: var(--rule-strong);
+}
+
+.check-note { margin-top: 8px; max-width: 620px; }
+
+/* 页脚署名 */
+.site-foot {
+  max-width: 1240px;
+  margin: 0 auto;
+  padding: 0 24px 40px;
+  font-size: 12px;
+  color: var(--ink-3);
+}
+
+@media (max-width: 899px) {
+  .result-actions .version-pick { grid-column: 1 / -1; justify-content: space-between; }
+  .version-pick select { flex: 1; }
+  .site-foot { padding: 0 18px 32px; }
+  .checks { margin-top: 36px; }
+}
+
+.sample-tag {
+  display: inline-block;
+  margin-left: 8px;
+  font-size: 11px;
+  line-height: 1.6;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--red-wash);
+  color: var(--red-ink);
+}
+.sample-tag[hidden] { display: none; }
+
+/* 窄屏顶栏：一行放得下，不折行 */
+@media (max-width: 899px) {
+  .topbar-inner {
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: 10px;
+    padding: 12px 16px;
+  }
+  .mark { font-size: 17px; white-space: nowrap; flex: none; }
+  .sim-chip { white-space: nowrap; flex: none; font-size: 11px; padding: 3px 7px; }
+  .steps {
+    margin-left: auto;
+    gap: 9px;
+    font-size: 11px;
+    white-space: nowrap;
+    flex: none;
+  }
+  .step { white-space: nowrap; padding-left: 10px; }
+  .step::before { width: 5px; height: 5px; }
 }

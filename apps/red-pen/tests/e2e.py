@@ -188,6 +188,15 @@ def test_main_flow(base_env):
         status, report, _ = client.raw("/api/report?version=1")
         check("引擎原页可打开", status == 200 and len(report) > 2000)
 
+        # 下载件是脚本生成的，必须还能被同一个脚本复核
+        sys.path.insert(0, APP_DIR)
+        from workspace import Workspace
+        sid = os.listdir(os.path.join(data, "sessions"))[0]
+        ws = Workspace(os.path.join(data, "sessions", sid))
+        verified = ws.check()
+        check("下载件能通过引擎复核（check）", verified["ok"],
+              " / ".join(verified["lines"])[:200])
+
         # 3 原样提交不虚增版本
         status, same = client.call("/api/draft", {"text": sample_text()})
         check("原样提交不生成新版本", status == 200 and same.get("created_version") is False
@@ -333,6 +342,69 @@ def test_llm_failure_then_retry(base_env):
         shutil.rmtree(data, ignore_errors=True)
 
 
+def test_versions_and_status(base_env):
+    """旧版能翻回去看；用户自己标的处理状态单独存，不写进引擎产物。"""
+    data = tempfile.mkdtemp(prefix="rp-data-")
+    server = Server(data, base_env)
+    client = Client(server.base)
+    try:
+        client.call("/api/draft", {"text": sample_text()})
+        client.call("/api/brief", {"audience": "家长", "purpose": "知道改期", "worries": []})
+        status, gen = client.call("/api/generate", {"request_id": "vs-1"})
+        job = wait_job(client, gen["job"]["id"]) if status == 200 else {}
+        check("状态用例：第 1 版批完了", job.get("status") == "done",
+              json.dumps(job.get("error"), ensure_ascii=False)[:200])
+        first_id = ((job.get("result") or {}).get("marks") or [{}])[0].get("id")
+
+        status, state = client.call("/api/state")
+        versions = state.get("state", {}).get("versions") or []
+        check("状态里带版本列表", status == 200 and len(versions) == 1
+              and versions[0]["version"] == 1 and versions[0]["has_review"] is True,
+              json.dumps(versions, ensure_ascii=False)[:200])
+
+        status, one = client.call("/api/version?n=1")
+        check("能单独取第 1 版的批注", status == 200 and (one.get("view") or {}).get("version") == 1,
+              str(status))
+        status, missing = client.call("/api/version?n=9")
+        check("取没有的版本给 404", status == 404, str(status))
+
+        status, saved = client.call("/api/marks/status",
+                                    {"version": 1, "marks": {str(first_id): "done"}})
+        check("能保存自己标的处理状态", status == 200 and saved.get("marks") == {str(first_id): "done"},
+              json.dumps(saved, ensure_ascii=False)[:160])
+        status, state = client.call("/api/state")
+        stored = (state.get("state", {}).get("mark_status") or {}).get("1") or {}
+        check("处理状态能读回来", stored.get(str(first_id)) == "done",
+              json.dumps(stored, ensure_ascii=False)[:160])
+
+        status, cleaned = client.call("/api/marks/status",
+                                      {"version": 1, "marks": {str(first_id): "乱填的"}})
+        check("乱填的状态被丢掉", status == 200 and cleaned.get("marks") == {},
+              json.dumps(cleaned, ensure_ascii=False)[:160])
+        status, _bad = client.call("/api/marks/status", {"version": 99, "marks": {}})
+        check("给不存在的版本存状态给 404", status == 404, str(status))
+
+        # 引擎的产物一个字节都没被动过
+        record_path = os.path.join(data, "sessions")
+        marks_files = []
+        for root, _dirs, files in os.walk(record_path):
+            if "marks.json" in files:
+                marks_files.append(os.path.join(root, "marks.json"))
+        check("处理状态没有写进引擎的 marks.json",
+              all("status" not in json.dumps(json.load(open(p, encoding="utf-8")))
+                  for p in marks_files),
+              str(len(marks_files)) + " 个文件")
+
+        other = Client(server.base)
+        status, other_state = other.call("/api/state")
+        check("另一个访客看不到这份处理状态",
+              not (other_state.get("state", {}).get("mark_status") or {}),
+              json.dumps(other_state.get("state", {}).get("mark_status"), ensure_ascii=False)[:120])
+    finally:
+        server.stop()
+        shutil.rmtree(data, ignore_errors=True)
+
+
 def test_unconfigured_model():
     """没有模型配置时如实报错，不伪造批注。"""
     data = tempfile.mkdtemp(prefix="rp-data-")
@@ -364,7 +436,13 @@ def test_unconfigured_model():
             client.call("/api/draft", {"text": sample_text()})
             status, gen = client.call("/api/generate", {"request_id": "nokey-1"})
             check("未配置模型时生成被拒（503）", status == 503, str(status))
-            check("拒的时候说清缺什么", "REDPEN_LLM" in (gen.get("message") or ""), gen.get("message", "")[:120])
+            check("拒的时候说的是人话，不甩环境变量名",
+                  "还没有接上模型" in (gen.get("message") or "")
+                  and "REDPEN_LLM" not in (gen.get("message") or ""),
+                  gen.get("message", "")[:120])
+            check("缺哪几项仍然记在 missing 里（给自检脚本用）",
+                  bool((gen.get("model") or {}).get("missing")),
+                  json.dumps(gen.get("model"), ensure_ascii=False)[:160])
         finally:
             proc.terminate()
             proc.wait(timeout=8)
@@ -531,6 +609,7 @@ def main():
     test_bad_quote(base_env)
     test_shape_failure(base_env)
     test_llm_failure_then_retry(base_env)
+    test_versions_and_status(base_env)
     test_unconfigured_model()
 
     failed = [row for row in RESULTS if not row[1]]

@@ -1,6 +1,6 @@
 /* 红笔改稿 · 前端。
    只做三件事：把稿件送出去、显示引擎给出的真实阶段、按引擎的定位结果排版。
-   任何「批注能不能显示」的判断都不在这里——过不了校验器就没有结果可显示。 */
+   任何“批注能不能显示”的判断都不在这里——过不了校验器就没有结果可显示。 */
 
 (function () {
   "use strict";
@@ -9,6 +9,7 @@
     model: null,
     engine: null,
     sample: "",
+    sampleBrief: null,
     state: null,
     view: null,
     stats: [],
@@ -16,8 +17,22 @@
     pendingRequest: null,
     selected: null,
     backTo: null,
-    timer: null
+    timer: null,
+    versions: [],
+    markStatus: {},
+    statusMap: {},
+    viewing: 1,
+    currentVersion: 1
   };
+
+  // 用户自己标的处理状态。和引擎的 marks.json 无关，单独存。
+  var STATUS_LABEL = {
+    "": "还没处理",
+    done: "我改过了",
+    keep: "不打算改",
+    later: "稍后再看"
+  };
+  var STATUS_ORDER = ["", "done", "keep", "later"];
 
   var $ = function (sel, root) { return (root || document).querySelector(sel); };
   var $$ = function (sel, root) {
@@ -90,13 +105,27 @@
     }
     input.addEventListener("input", refresh);
 
-    $("#btn-sample").addEventListener("click", function () {
+    $("#btn-sample").addEventListener("click", async function () {
+      var button = this;
+      button.disabled = true;
       input.value = S.sample;
       refresh();
       $("#sample-hint").hidden = false;
-      input.focus();
-      input.setSelectionRange(0, 0);
       input.scrollTop = 0;
+      // 示例连写作目的一起填，但不替用户按“开始批注”：
+      // 填完停在这一屏，用户看清了再自己点，生成走的是真实流程。
+      try {
+        var data = await api("/api/draft", { method: "POST", body: { text: S.sample } });
+        absorbState((await api("/api/state")).state);
+        renderBrief(data, S.sampleBrief, true);
+        show("brief");
+        $("#btn-generate").textContent = "按这篇示例开始批注";
+      } catch (err) {
+        toast(err.message);
+        input.focus();
+      } finally {
+        button.disabled = false;
+      }
     });
 
     $("#btn-upload").addEventListener("click", function () { $("#file-input").click(); });
@@ -128,7 +157,7 @@
       button.textContent = "收稿中……";
       try {
         var data = await api("/api/draft", { method: "POST", body: { text: text } });
-        S.state = (await api("/api/state")).state;
+        absorbState((await api("/api/state")).state);
         renderBrief(data);
         show("brief");
       } catch (err) {
@@ -141,8 +170,11 @@
   }
 
   // ───────────────────────────────────── 确认目的
-  function renderBrief(draftInfo) {
+  function renderBrief(draftInfo, fallbackBrief, isSample) {
     var brief = (draftInfo && draftInfo.brief) || {};
+    var hasOwn = (brief.audience || brief.purpose || (brief.worries || []).length);
+    if (!hasOwn && fallbackBrief) brief = fallbackBrief;
+    $("#sample-tag").hidden = !isSample;
     var text = $("#draft-input").value.trim();
     $("#recap-text").textContent = text.length > 220 ? text.slice(0, 220) + "……" : text;
     var meta = [];
@@ -156,22 +188,21 @@
 
     var generic = $("#q-generic");
     var fields = ["#q-audience", "#q-purpose", "#q-worries"];
-    // 默认不勾「按通用标准」：一进来就能写，勾选是用户自己做的选择。
+    // 默认不勾“按通用标准”：一进来就能写，勾选是用户自己做的选择。
     generic.checked = false;
     fields.forEach(function (sel) { $(sel).disabled = false; });
+    $("#generic-note").hidden = true;
+    $("#btn-generate").textContent = "开始批注";
 
     var disclosure = $("#disclosure");
     if (S.model && S.model.configured && !S.model.simulated) {
-      disclosure.innerHTML = "这次会把稿件正文和上面三条标准发送给你配置的模型服务（<strong>" +
-        escapeHtml(S.model.model) + "</strong>）生成批注。密钥只在服务端，浏览器里没有。" +
-        "校验在本机服务端完成，红笔稿不会上传。";
+      disclosure.innerHTML = "这次会把稿件正文和上面三条标准发送给模型服务生成批注。" +
+        "校验在服务端完成，红笔稿不会外传。";
     } else if (S.model && S.model.simulated) {
       disclosure.innerHTML = "<strong>当前是模拟通道。</strong>批注由本地模板生成，不是模型写的，" +
-        "只用来跑通「收稿 → 校验 → 出报告」这条链路，不能当作真实批注。";
+        "只用来跑通“收稿 → 校验 → 出报告”这条链路，不能当作真实批注。";
     } else {
-      disclosure.innerHTML = "<strong>还没有配置模型。</strong>" +
-        escapeHtml((S.model && S.model.note) || "服务端缺模型配置。") +
-        " 现在点下去会如实报错，不会伪造批注。";
+      disclosure.innerHTML = "<strong>还没有配置模型。</strong>现在点下去会如实报错，不会伪造批注。";
     }
   }
 
@@ -183,6 +214,7 @@
         $(sel).disabled = generic.checked;
         if (generic.checked) $(sel).value = "";
       });
+      $("#generic-note").hidden = !generic.checked;
     });
 
     $("#btn-back-compose").addEventListener("click", function () {
@@ -208,7 +240,7 @@
         if (data.invalidated) {
           toast("写作目的改过了，之前那一轮的批注已作废，现在重新批。");
         }
-        S.state = (await api("/api/state")).state;
+        absorbState((await api("/api/state")).state);
         startGeneration();
       } catch (err) {
         toast(err.message);
@@ -253,7 +285,7 @@
         S.jobId = null;
         S.pendingRequest = null;
         if (job.status === "done") {
-          S.state = (await api("/api/state")).state;
+          absorbState((await api("/api/state")).state);
           renderResult(job.result, job.result.stats || []);
           show("result");
         } else {
@@ -310,20 +342,31 @@
     var box = $("#run-error");
     box.innerHTML = "";
     box.hidden = false;
-    box.appendChild(el("h3", null, "这次没有批成"));
+    box.appendChild(el("h3", null, "这一遍没批成"));
     box.appendChild(el("p", null, message));
-    if (errors && errors.length) {
-      var ul = el("ul");
-      errors.slice(0, 12).forEach(function (line) { ul.appendChild(el("li", null, line)); });
-      box.appendChild(ul);
-    }
-    if (warnings && warnings.length) {
-      box.appendChild(el("p", "hint", "校验器另有提醒：" + warnings.slice(0, 3).join("；")));
+    box.appendChild(el("p", "hint",
+      "稿子和写作目的都还在，不用重贴。可以直接重试；如果是写作目的没说清，回去改一下再批。"));
+
+    if ((errors && errors.length) || (warnings && warnings.length)) {
+      var details = el("details", "checks");
+      details.appendChild(el("summary", null, "校验器具体说了什么"));
+      var body = el("div", "checks-body");
+      if (errors && errors.length) {
+        var ul = el("ul", "err-list");
+        errors.slice(0, 12).forEach(function (line) { ul.appendChild(el("li", null, line)); });
+        body.appendChild(ul);
+      }
+      if (warnings && warnings.length) {
+        var wl = el("ul", "warn-list");
+        warnings.slice(0, 5).forEach(function (line) { wl.appendChild(el("li", null, line)); });
+        body.appendChild(wl);
+      }
+      details.appendChild(body);
+      box.appendChild(details);
     }
     if (model) {
       box.appendChild(el("p", "hint", "模型状态：" + (model.note || "")));
     }
-    box.appendChild(el("p", "hint", "稿件和写作目的都还在，可以直接重试；也可以回去改写作目的。"));
 
     var actions = el("div", "run-actions");
     var retry = el("button", "primary", "重试这一遍");
@@ -354,7 +397,7 @@
     });
   }
 
-  // 桌面双栏：把两栏的高度压到「刚好放得进一屏」，避免出现两层滚动条
+  // 桌面双栏：把两栏的高度压到“刚好放得进一屏”，避免出现两层滚动条
   function fitPanes() {
     var root = document.documentElement;
     if (window.innerWidth < 900) {
@@ -372,36 +415,109 @@
     S.view = view;
     S.stats = stats || [];
     S.selected = null;
+    S.viewing = view.version;
+    S.markStatus = S.statusMap[String(view.version)] || {};
 
     var version = view.version;
-    var ratio = Math.round((view.anchored_ratio || 0) * 100);
     var counts = view.counts || {};
     var meta = $("#result-meta");
-    meta.innerHTML = "第 <b>" + version + "</b> 版 · 共 <b>" + view.total + "</b> 条批注 · 钉住 <b>" +
-      view.anchored_count + "</b> 条（" + ratio + "%）" +
-      (view.unlocated.length ? " · <b>" + view.unlocated.length + "</b> 条未能定位" : "") +
-      "<br>需要处理 " + (counts.major || 0) + " · 可以改进 " + (counts.minor || 0) +
-      " · 供你参考 " + (counts.remark || 0);
+    meta.innerHTML = "第 <b>" + version + "</b> 版 · <b>" + view.total + "</b> 条批注" +
+      (view.unlocated.length ? "，其中 <b>" + view.unlocated.length + "</b> 条没能对上原句" : "");
+
+    var sub = $("#result-sub");
+    var parts = [];
+    if (counts.major) parts.push("需要处理 " + counts.major);
+    if (counts.minor) parts.push("可以改进 " + counts.minor);
+    if (counts.remark) parts.push("供你参考 " + counts.remark);
+    sub.textContent = parts.join(" · ");
 
     var sim = $("#sim-banner");
     if (view.simulated) {
       sim.hidden = false;
       sim.className = "banner";
       sim.innerHTML = "<b>这一份是模拟批注。</b>当前没有配置模型，批注由本地模板生成，" +
-        "只用来验证「收稿 → 校验 → 定位 → 下载」这条链路。它不是模型读你的稿子写出来的意见，不能当验收结果。";
+        "只用来验证“收稿 → 校验 → 定位 → 下载”这条链路。它不是模型读你的稿子写出来的意见，不能当验收结果。";
     } else {
       sim.hidden = true;
     }
     $("#stale-banner").hidden = true;
 
+    var old = $("#old-banner");
+    if (view.archived) {
+      old.hidden = false;
+      old.className = "banner note";
+      old.innerHTML = "你正在看<b>第 " + version + " 版</b>的红笔稿，这是旧稿，批注也停在那一版。" +
+        "最新是第 " + S.currentVersion + " 版。";
+      var back = el("button", "ghost small", "回到最新一版");
+      back.type = "button";
+      back.addEventListener("click", function () { loadVersion(S.currentVersion); });
+      old.appendChild(document.createTextNode(" "));
+      old.appendChild(back);
+    } else {
+      old.hidden = true;
+    }
+
+    renderVersionPicker();
+    $("#checks").hidden = false;
     renderSplit(view);
     renderMobile(view);
     renderUnlocated(view);
     renderCompare(view, stats);
+    renderChecks(view);
     resetRevise(view);
     $("#btn-download").dataset.version = version;
-    $("#btn-open-report").dataset.version = version;
+    $("#btn-revise").hidden = !!view.archived;
     requestAnimationFrame(fitPanes);
+  }
+
+  function renderVersionPicker() {
+    var wrap = $("#version-pick");
+    var select = $("#version-select");
+    if (!S.versions || S.versions.length < 2) { wrap.hidden = true; return; }
+    wrap.hidden = false;
+    select.innerHTML = "";
+    S.versions.slice().reverse().forEach(function (row) {
+      var option = el("option", null,
+        "第 " + row.version + " 版" + (row.has_review ? "" : "（没批过）") + (row.current ? " · 最新" : ""));
+      option.value = String(row.version);
+      option.disabled = !row.has_review;
+      option.selected = row.version === S.viewing;
+      select.appendChild(option);
+    });
+  }
+
+  function renderChecks(view) {
+    var body = $("#checks-body");
+    body.innerHTML = "";
+    var rows = [];
+    rows.push(["批注条数", view.total + " 条"]);
+    rows.push(["对上原句", view.anchored_count + " 条" +
+      (view.total ? "（" + Math.round((view.anchored_ratio || 0) * 100) + "%）" : "")]);
+    if (view.unlocated.length) rows.push(["没能对上", view.unlocated.length + " 条，单独列在下面"]);
+    if (view.rounds) rows.push(["校验轮次", "第 " + view.rounds + " 轮通过"]);
+    if (view.simulated) rows.push(["批注来源", "模拟通道，不是模型写的"]);
+
+    var table = el("dl", "checks-grid");
+    rows.forEach(function (row) {
+      table.appendChild(el("dt", null, row[0]));
+      table.appendChild(el("dd", null, row[1]));
+    });
+    body.appendChild(table);
+
+    if (S.stats && S.stats.length) {
+      body.appendChild(el("p", "checks-label", "脚本给出的原始统计"));
+      var ul = el("ul", "stats-list");
+      S.stats.forEach(function (line) { ul.appendChild(el("li", null, line)); });
+      body.appendChild(ul);
+    }
+    if (view.warnings && view.warnings.length) {
+      body.appendChild(el("p", "checks-label", "提醒（不影响这一版批注）"));
+      var wl = el("ul", "warn-list");
+      view.warnings.forEach(function (line) { wl.appendChild(el("li", null, line)); });
+      body.appendChild(wl);
+    }
+    body.appendChild(el("p", "hint",
+      "这些数字是脚本校验时算出来的，用来判断这一版靠不靠谱；看不看都不影响读批注。"));
   }
 
   function priorityBlock(view) {
@@ -468,7 +584,8 @@
   }
 
   function cardNode(mark) {
-    var card = el("article", "card level-" + mark.level);
+    var status = S.markStatus[String(mark.id)] || "";
+    var card = el("article", "card level-" + mark.level + (status ? " status-" + status : ""));
     card.dataset.markId = String(mark.id);
     card.tabIndex = 0;
     card.setAttribute("role", "button");
@@ -489,8 +606,27 @@
       card.appendChild(fix);
     }
 
+    // 用户自己的处理状态：只记在这台浏览器对应的会话里，不动稿子，也不写进脚本产物。
+    var statusRow = el("div", "status-row");
+    statusRow.setAttribute("role", "group");
+    statusRow.setAttribute("aria-label", "第 " + mark.id + " 条的处理状态");
+    STATUS_ORDER.forEach(function (value) {
+      var chip = el("button", "status-chip" + (value === status ? " is-on" : ""),
+        STATUS_LABEL[value]);
+      chip.type = "button";
+      chip.dataset.status = value;
+      chip.setAttribute("aria-pressed", value === status ? "true" : "false");
+      chip.addEventListener("click", function (event) {
+        event.stopPropagation();
+        setMarkStatus(mark.id, value, card);
+      });
+      statusRow.appendChild(chip);
+    });
+    card.appendChild(statusRow);
+
     card.addEventListener("click", function () { select(mark.id, "card"); });
     card.addEventListener("keydown", function (event) {
+      if (event.target !== card) return;
       if (event.key === "Enter" || event.key === " ") {
         event.preventDefault();
         select(mark.id, "card");
@@ -504,6 +640,32 @@
       }
     });
     return card;
+  }
+
+  function setMarkStatus(id, value, card) {
+    var key = String(id);
+    if (value) S.markStatus[key] = value;
+    else delete S.markStatus[key];
+    S.statusMap[String(S.viewing)] = S.markStatus;
+
+    $$('[data-mark-id="' + key + '"]').forEach(function (node) {
+      if (node.classList.contains("card")) {
+        node.classList.remove("status-done", "status-keep", "status-later");
+        if (value) node.classList.add("status-" + value);
+        $$(".status-chip", node).forEach(function (chip) {
+          var on = chip.dataset.status === value;
+          chip.classList.toggle("is-on", on);
+          chip.setAttribute("aria-pressed", on ? "true" : "false");
+        });
+      }
+    });
+
+    api("/api/marks/status", {
+      method: "POST",
+      body: { version: S.viewing, marks: S.markStatus }
+    }).catch(function (err) {
+      toast("处理状态没存上：" + err.message);
+    });
   }
 
   function renderSplit(view) {
@@ -552,6 +714,16 @@
     });
   }
 
+  function compareNumbers(stats) {
+    // 引擎给的是人话：“上一版钉住的 8 条批注里有 1 条在新稿里消失了”。
+    // 只读这两个数字，用来把“还能找到几条”和“这次多了几条”算清楚。
+    for (var i = 0; i < (stats || []).length; i += 1) {
+      var hit = /上一版钉住的\s*(\d+)\s*条批注里有\s*(\d+)\s*条/.exec(stats[i]);
+      if (hit) return { prev: Number(hit[1]), gone: Number(hit[2]) };
+    }
+    return null;
+  }
+
   function renderCompare(view, stats) {
     var box = $("#compare");
     var list = $("#compare-list");
@@ -562,13 +734,27 @@
     });
     if (start < 0 || /^这是第 1 版/.test((stats || [])[start])) { box.hidden = true; return; }
     box.hidden = false;
-    (stats || []).slice(start).forEach(function (line, index) {
+
+    var numbers = compareNumbers(stats);
+    if (numbers) {
+      var still = Math.max(0, numbers.prev - numbers.gone);
+      var added = Math.max(0, view.total - still);
+      var summary = el("li", "compare-sum");
+      summary.appendChild(el("span", "compare-cell",
+        "还能找到 " + still + " 条旧引文"));
+      summary.appendChild(el("span", "compare-cell warn-cell",
+        "找不到 " + numbers.gone + " 条"));
+      summary.appendChild(el("span", "compare-cell",
+        "这一版新写了 " + added + " 条意见"));
+      list.appendChild(summary);
+    }
+
+    (stats || []).slice(start).forEach(function (line) {
       var trimmed = line.trim();
       if (!trimmed) return;
-      var li = el("li", index === 0 ? "is-head" : null, trimmed);
-      list.appendChild(li);
+      var head = /^(与上一版|这是第 1 版)/.test(trimmed);
+      list.appendChild(el("li", head ? "is-head" : "is-item", trimmed));
     });
-    list.appendChild(el("li", "is-head", "本轮新写了 " + view.total + " 条批注，就是上面这些。"));
   }
 
   // ───────────────────────────────────── 选择与定位
@@ -648,15 +834,29 @@
     });
   }
 
-  // ───────────────────────────────────── 下载 / 原页
+  // ───────────────────────────────────── 下载 / 换版本
+  async function loadVersion(version) {
+    if (!version) return;
+    try {
+      var data = await api("/api/version?n=" + encodeURIComponent(version));
+      S.statusMap[String(version)] = data.mark_status || {};
+      S.stats = [];
+      renderResult(data.view, []);
+      show("result");
+    } catch (err) {
+      toast(err.message);
+    }
+  }
+
   function wireResultActions() {
     $("#btn-download").addEventListener("click", function () {
       var version = this.dataset.version || (S.view && S.view.version) || "";
       window.location.href = "/api/download?version=" + encodeURIComponent(version);
     });
-    $("#btn-open-report").addEventListener("click", function () {
-      var version = this.dataset.version || (S.view && S.view.version) || "";
-      window.open("/api/report?version=" + encodeURIComponent(version), "_blank", "noopener");
+    $("#version-select").addEventListener("change", function () {
+      var value = Number(this.value);
+      if (!value || value === S.viewing) return;
+      loadVersion(value);
     });
     $("#btn-change-brief").addEventListener("click", function () {
       show("brief");
@@ -708,7 +908,7 @@
           toast("稿子没变，没有生成新版本。");
           return;
         }
-        S.state = (await api("/api/state")).state;
+        absorbState((await api("/api/state")).state);
         $("#revise-panel").hidden = true;
         toast("收到第 " + data.version + " 版，重新批一遍。");
         startGeneration();
@@ -725,13 +925,18 @@
   function renderStale(lines) {
     show("result");
     $("#sim-banner").hidden = true;
+    $("#old-banner").hidden = true;
+    $("#version-pick").hidden = true;
     $("#draft-pane").innerHTML = "";
     $("#notes-pane").innerHTML = "";
     $("#flow-pane").innerHTML = "";
     $("#unlocated").hidden = true;
     $("#compare").hidden = true;
+    $("#checks").hidden = true;
     $("#revise-panel").hidden = true;
+    $("#btn-revise").hidden = true;
     $("#result-meta").textContent = "";
+    $("#result-sub").textContent = "";
     var banner = $("#stale-banner");
     banner.hidden = false;
     banner.className = "banner warn";
@@ -739,7 +944,13 @@
       (lines && lines.length ? "<br>" + lines.map(escapeHtml).join("<br>") : "") +
       "<br>按新的稿子重新批一遍。";
     $("#btn-download").dataset.version = "";
-    $("#btn-open-report").dataset.version = "";
+  }
+
+  function absorbState(state) {
+    S.state = state || {};
+    S.versions = (S.state.versions || []);
+    S.currentVersion = S.state.version || (S.view ? S.view.version : 1) || 1;
+    S.statusMap = S.state.mark_status || {};
   }
 
   // ───────────────────────────────────── 启动
@@ -758,14 +969,15 @@
       S.model = data.model;
       S.engine = data.engine;
       S.sample = data.sample || "";
-      S.state = data.state;
+      S.sampleBrief = data.sample_brief || null;
+      absorbState(data.state);
     } catch (err) {
       toast("服务端没有响应：" + err.message);
       return;
     }
 
     if (!S.engine.ready) {
-      toast("服务端缺校验器脚本，先跑 scripts/sync_engine.py。");
+      toast("服务端还没准备好，暂时不能批注。");
     }
     if (S.model && S.model.simulated) {
       $("#sim-chip").hidden = false;
