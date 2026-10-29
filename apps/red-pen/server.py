@@ -181,7 +181,23 @@ def run_job(job, ws):
         for attempt in range(1, MAX_ROUNDS + 1):
             job["round"] = attempt
             set_stage(job, 1, "active", "第 %d 轮" % attempt if attempt > 1 else "")
-            marks, meta = llm.generate(ctx, feedback, raw_draft=ws.raw_draft())
+            try:
+                marks, meta = llm.generate(ctx, feedback, raw_draft=ws.raw_draft())
+            except llm.LLMError as exc:
+                # 批注缺字段（缺 note / 缺 quote / 不是对象 / 类型不对）：这一轮算没过，
+                # 带着「第几条缺什么」退回重写；到次数上限才认输。
+                # 绝不丢掉坏的那条把其余交上去——少一条意见等于替作者把问题吞了。
+                if exc.code != "shape":
+                    raise
+                set_stage(job, 1, "failed", "第 %d 轮：批注不完整" % attempt)
+                if attempt == MAX_ROUNDS:
+                    raise JobFailure(
+                        "模型连着 %d 次给出的批注不完整，没能进校验。缺什么写在下面，"
+                        "稿子和写作目的都保留着，可以直接重试。" % MAX_ROUNDS,
+                        errors=[exc.message])
+                feedback = exc.message
+                set_stage(job, 1, "pending", "退回重写")
+                continue
             job["simulated"] = meta.get("simulated", False)
             set_stage(job, 1, "done", "模型给出 %d 条批注%s" % (
                 len(marks), "（模拟）" if meta.get("simulated") else ""))
@@ -189,6 +205,8 @@ def run_job(job, ws):
             review = ws.review(marks, ctx["context_hash"])
             last = review
             if review["ok"]:
+                # 这一版用的写作目的单独存一份：以后翻旧版时用它自己的标准。
+                ws.save_brief_snapshot(ctx["version"], ctx.get("brief"))
                 set_stage(job, 2, "done", "通过 · %s" % _ratio_text(ws))
                 break
             set_stage(job, 2, "failed", "第 %d 轮没过：%d 处不合格" % (attempt, len(review["errors"])))
@@ -305,13 +323,32 @@ def versions_of(ws):
     return out
 
 
+def current_review(ws):
+    """当前这一版的红笔稿到底还算不算数。
+
+    `stats` 退出 1 表示 context_hash 变了——正文或写作目的改过，那一版批注已经作废。
+    所有对外取结果的接口（state / version / report / download）都必须先问这里，
+    不能只在页面上把按钮藏起来：藏起来的按钮拦不住直接敲接口。
+    """
+    record = ws.record()
+    if not record:
+        return {"exists": False, "stale": False, "record": None,
+                "lines": ["还没有通过校验的批注。"]}
+    stats = ws.stats()
+    return {"exists": True, "stale": stats["stale"], "record": record, "lines": stats["lines"]}
+
+
+STALE_NOTE = "正文或写作目的改过了，这一版的批注已经作废，重新批一次才能看。"
+
+
 def archived_view(ws, version):
-    """旧版的红笔稿视图。坐标来自那一版自己的 draft 与 marks，不借用当前版。"""
+    """旧版的红笔稿视图。坐标、写作目的都来自那一版自己，不借用当前版。"""
     record = ws.archived_record(version)
     raw = ws.archived_draft(version)
     if not record or raw is None:
         return None
     vm = engine_bridge.view_model(raw, record)
+    brief = ws.archived_brief(version)
     return {
         "version": version,
         "at": record.get("at"),
@@ -323,7 +360,9 @@ def archived_view(ws, version):
         "priority": vm["priority"],
         "total": vm["total"],
         "anchored_count": vm["anchored_count"],
-        "brief": ws.read_brief() or {},
+        # 这一版当时的写作目的；老工作区没存快照就是空，绝不拿当前版的顶上。
+        "brief": brief or {},
+        "brief_known": brief is not None,
         "archived": True,
     }
 
@@ -584,19 +623,18 @@ class Handler(BaseHTTPRequestHandler):
             "versions": versions_of(ws),
             "mark_status": read_status(ws.root),
         })
-        record = ws.record()
-        if record and raw is not None:
-            stats = ws.stats()
+        review = current_review(ws)
+        if review["exists"] and raw is not None:
             payload["review"] = {
                 "exists": True,
-                "version": record.get("version"),
-                "at": record.get("at"),
-                "stale": stats["stale"],
-                "stats_lines": stats["lines"],
+                "version": (review["record"] or {}).get("version"),
+                "at": (review["record"] or {}).get("at"),
+                "stale": review["stale"],
+                "stats_lines": review["lines"],
             }
-            if not stats["stale"]:
+            if not review["stale"]:
                 try:
-                    payload["view"] = build_view(ws, record)
+                    payload["view"] = build_view(ws, review["record"])
                 except Exception:
                     payload["view"] = None
                     payload["review"]["render_error"] = True
@@ -719,7 +757,18 @@ class Handler(BaseHTTPRequestHandler):
         if job["status"] == "running" and time.time() - job["started"] > JOB_TIMEOUT:
             job["status"] = "failed"
             job["error"] = {"message": "这个任务超时了，输入还在，可以重试。", "errors": [], "warnings": []}
-        return self._json(200, {"ok": True, "job": public_job(job)})
+        data = public_job(job)
+        if data.get("result"):
+            # 任务结果是那一刻的快照。只有它正好是磁盘上那一份结果时才算「当前有效」；
+            # 之后改过正文或写作目的、或者已经重新批过，都不能从这里绕回来。
+            _sid, _root, ws = self._ws()
+            review = current_review(ws)
+            current_at = (review["record"] or {}).get("at")
+            if (not review["exists"] or review["stale"]
+                    or data["result"].get("at") != current_at):
+                data.pop("result", None)
+                data["stale"] = True
+        return self._json(200, {"ok": True, "job": data})
 
     # -------------------------------------------------- 旧版视图与处理状态
     def _version(self, query):
@@ -732,8 +781,14 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(404, "没有这一版。")
         try:
             if version == ws.version():
-                record = ws.record()
-                view = build_view(ws, record) if record else None
+                review = current_review(ws)
+                if not review["exists"]:
+                    return self._error(404, "这一版还没有通过校验的批注。")
+                if review["stale"]:
+                    # 作废的结果不能从别的接口再变回「当前有效」。
+                    return self._error(409, STALE_NOTE, stale=True, version=version,
+                                       stats_lines=review["lines"])
+                view = build_view(ws, review["record"])
             else:
                 view = archived_view(ws, version)
         except Exception:
@@ -809,17 +864,24 @@ class Handler(BaseHTTPRequestHandler):
         sid, _root, ws = self._ws()
         if not ws.exists():
             return self._error(404, "还没有生成过红笔稿。")
+        current = ws.version()
         raw_version = (query.get("version") or [""])[0]
         if raw_version:
             if not raw_version.isdigit():
                 return self._error(400, "版本号不对。")
             version = int(raw_version)
-            if version < 1 or version > ws.version():
+            if version < 1 or version > current:
                 return self._error(404, "没有这一版。")
-            path = ws.report_path(None if version == ws.version() else version)
         else:
-            version = ws.version()
-            path = ws.report_path()
+            version = current
+        if version == current:
+            # 当前版作废了就不能再当有效报告发出去，下载也一样。
+            review = current_review(ws)
+            if not review["exists"]:
+                return self._error(404, "这一版还没有红笔稿。")
+            if review["stale"]:
+                return self._error(409, STALE_NOTE, stale=True, version=version)
+        path = ws.report_path(None if version == current else version)
         if not os.path.isfile(path):
             return self._error(404, "这一版还没有红笔稿。")
         with open(path, "rb") as fh:

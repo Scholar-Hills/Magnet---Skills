@@ -100,6 +100,37 @@ class Workspace(object):
         with open(path, "r", encoding="utf-8") as fh:
             return json.load(fh)
 
+    # ------------------------------------------------------------ 写作目的快照
+    #
+    # 引擎归档到 history/vN/ 的只有 draft、marks、review.html，不带 brief.json。
+    # 所以每一版通过校验时，这里另存一份当时用的写作目的：翻旧版时用那一版
+    # 自己的标准，不能拿当前版的 brief 顶上。
+    def brief_snapshot_path(self, version):
+        return os.path.join(self.dir, "brief-history", "v%d.json" % version)
+
+    def save_brief_snapshot(self, version, brief):
+        if not brief:
+            return None
+        folder = os.path.join(self.dir, "brief-history")
+        os.makedirs(folder, exist_ok=True)
+        path = self.brief_snapshot_path(version)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(brief, fh, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+        return path
+
+    def archived_brief(self, version):
+        """那一版通过校验时用的写作目的；老工作区没有快照时返回 None。"""
+        path = self.brief_snapshot_path(version)
+        if not os.path.isfile(path):
+            return None
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                return json.load(fh)
+        except (OSError, json.JSONDecodeError):
+            return None
+
     # ------------------------------------------------------------ 收稿
     def init_text(self, text):
         """把正文送进 init（标准输入通道）。返回 (是否新版本, 引擎提示)。"""

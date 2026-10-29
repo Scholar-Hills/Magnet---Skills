@@ -199,6 +199,58 @@ def build_messages(context, feedback=None):
 
 _FENCE = re.compile(r"^```[a-zA-Z]*\s*|\s*```$")
 
+# 结构检查只认这四个键；不认识的键丢掉并计数，不静默混过去。
+MARK_KEYS = ("quote", "level", "note", "fix")
+# 必填的只有这两个。level 缺了引擎有默认值，fix 本来就可选。
+REQUIRED_KEYS = ("quote", "note")
+
+
+def check_marks_shape(marks):
+    """结构检查：条目是不是对象、必要字段在不在、类型对不对。
+
+    这里只管「这条批注能不能交给校验器」，内容好坏由引擎的六道闸判。
+    不合规就**整份退回**，绝不丢掉坏的那条、把其余交上去：
+    少一条意见等于替作者把问题吞了，凑出来的通过率没有意义。
+    空串 fix 例外——那是「没给改法」，按去掉这个键处理，不算缺字段。
+
+    返回 (规整后的条目, 被丢掉的键数)；有问题抛 LLMError("shape")，
+    消息里逐条写清是第几条、缺了什么。
+    """
+    problems = []
+    cleaned = []
+    stripped = 0
+    for index, item in enumerate(marks, start=1):
+        if not isinstance(item, dict):
+            problems.append("第 %d 条不是对象（批注应当写成 {…}）" % index)
+            continue
+        row = {}
+        bad_keys = set()
+        for key in MARK_KEYS:
+            if key not in item or item[key] is None:
+                continue
+            value = item[key]
+            if not isinstance(value, str):
+                problems.append("第 %d 条的 %s 不是字符串（给的是 %s）"
+                                % (index, key, type(value).__name__))
+                bad_keys.add(key)
+                continue
+            if key == "fix" and not value.strip():
+                # 空串等于没给改法。引擎的原话就是「要么写清怎么改，要么把这个键去掉」，
+                # 这里按「去掉这个键」处理：不动引文、不动批语、不动改法额度。
+                # 真实跑过一篇通知，模型连给四条 "fix": ""，三轮都卡在同一句上。
+                stripped += 1
+                continue
+            row[key] = value
+        for key in REQUIRED_KEYS:
+            if key not in bad_keys and key not in row:
+                problems.append("第 %d 条缺 %s" % (index, key))
+        stripped += len([k for k in item if k not in MARK_KEYS])
+        cleaned.append(row)
+    if problems:
+        raise LLMError("shape", "模型给出的批注不完整：%s。每一条都要写全，"
+                                "缺字段的那条要补齐，不能少交几条。" % "；".join(problems))
+    return cleaned, stripped
+
 
 def parse_marks(text):
     """从模型输出里取出 marks 数组。只做解析，不做「修正」。"""
@@ -224,26 +276,7 @@ def parse_marks(text):
     marks = data.get("marks")
     if not isinstance(marks, list) or not marks:
         raise LLMError("no_marks", "模型没有给出任何批注。")
-    cleaned, stripped = [], 0
-    for item in marks:
-        if not isinstance(item, dict):
-            continue
-        row = {}
-        for key in ("quote", "level", "note", "fix"):
-            value = item.get(key)
-            if isinstance(value, str):
-                if key == "fix" and not value.strip():
-                    # 空串等于没给改法。引擎的原话就是「要么写清怎么改，要么把这个键去掉」，
-                    # 这里按「去掉这个键」处理：不动引文、不动批语、不动改法额度。
-                    # 真实跑过一篇通知，模型连给四条 "fix": ""，三轮都卡在同一句上。
-                    continue
-                row[key] = value
-        stripped += max(0, len(item) - len(row))
-        if row.get("quote") and row.get("note"):
-            cleaned.append(row)
-    if not cleaned:
-        raise LLMError("no_marks", "模型给出的批注里没有一条同时带引文和批语。")
-    return cleaned, stripped
+    return check_marks_shape(marks)
 
 
 # ---------------------------------------------------------------- 调用
@@ -342,6 +375,10 @@ def _mock_marks(context, fault=None):
     if fault == "shape":
         # 测试用故障注入：交一份形状不合格的批注，看校验器是否拒收、应用是否如实转述。
         marks.append({"quote": "", "level": "major", "note": "空引文"})
+    if fault == "shape_missing_note":
+        # 测试用故障注入：整条缺 note。这条必须在进引擎之前被拦下并说清是第几条，
+        # 不能悄悄丢掉这一条、把其余的交上去。
+        marks.append({"quote": chosen[-1] if chosen else "第一句", "level": "major"})
     return marks
 
 
@@ -364,7 +401,9 @@ def generate(context, feedback=None, raw_draft=None):
         ctx = dict(context)
         ctx["_raw"] = raw_draft
         marks = _mock_marks(ctx, fault)
+        # 模拟通道也走同一套结构检查，否则「缺 note」这类问题只有真实模型才碰得到。
+        marks, stripped = check_marks_shape(marks)
         return marks, {"provider": "mock", "model": "mock", "simulated": True,
-                       "stripped_fields": 0}
+                       "stripped_fields": stripped}
     st = status()
     raise LLMError("unconfigured", st["note"])

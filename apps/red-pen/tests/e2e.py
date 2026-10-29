@@ -642,6 +642,204 @@ def test_keepalive_after_post(base_env):
         shutil.rmtree(data, ignore_errors=True)
 
 
+def test_parse_marks_shape():
+    """不完整的批注必须整份退回并说清第几条缺什么，不能悄悄丢掉那一条。
+
+    这条来自独立复查：两条批注里第二条缺 note，parse_marks 只返回第一条，
+    stripped_fields 还是 0——意见在进引擎之前就消失了，等于替作者把问题吞了。
+    """
+    sys.path.insert(0, APP_DIR)
+    import llm
+
+    def payload(*marks):
+        return json.dumps({"marks": list(marks)}, ensure_ascii=False)
+
+    good = {"quote": "本周六上午 9 点", "level": "major", "note": "没写具体日期，读者会记错"}
+    good2 = {"quote": "请提前储水", "level": "minor", "note": "没说储多少，读者可能只接一盆"}
+
+    def expect_shape(text, *needles):
+        try:
+            llm.parse_marks(text)
+            return None
+        except llm.LLMError as exc:
+            missing = [n for n in needles if n not in exc.message]
+            return (exc.code, exc.message, missing)
+
+    got = expect_shape(payload(good, {"quote": "请提前储水", "level": "minor"}), "第 2 条缺 note")
+    check("缺 note 的条目让整份退回", got is not None and got[0] == "shape", str(got)[:200])
+    check("退回时说清是第 2 条缺 note", got is not None and not got[2], str(got)[:200])
+
+    got = expect_shape(payload({"level": "major", "note": "读者会误解这句"}, good2), "第 1 条缺 quote")
+    check("缺 quote 的条目让整份退回", got is not None and got[0] == "shape", str(got)[:200])
+    check("退回时说清是第 1 条缺 quote", got is not None and not got[2], str(got)[:200])
+
+    got = expect_shape(payload(good, "这一条根本不是对象"), "第 2 条不是对象")
+    check("条目不是对象时整份退回", got is not None and got[0] == "shape", str(got)[:200])
+    check("退回时说清第 2 条不是对象", got is not None and not got[2], str(got)[:200])
+
+    got = expect_shape(payload({"quote": "本周六上午 9 点", "level": "major", "note": 42}),
+                       "第 1 条的 note 不是字符串")
+    check("必要字段类型不对时整份退回", got is not None and got[0] == "shape", str(got)[:200])
+    check("退回时说清哪个字段类型不对", got is not None and not got[2], str(got)[:200])
+
+    got = expect_shape(payload({"quote": "本周六上午 9 点", "level": "major",
+                                "note": "读者会记错日期", "fix": 3}), "第 1 条的 fix 不是字符串")
+    check("可选字段类型不对也要退回", got is not None and got[0] == "shape", str(got)[:200])
+
+    # 空串 fix 是「没给改法」，不是缺字段——这条不能误伤
+    marks, stripped = llm.parse_marks(payload(
+        {"quote": "本周六上午 9 点", "level": "major", "note": "读者会记错日期", "fix": ""},
+        {"quote": "请提前储水", "level": "minor", "note": "没说储多少，读者可能只接一盆",
+         "fix": "  "}))
+    check("空串 fix 不算缺字段", len(marks) == 2 and "fix" not in marks[0] and "fix" not in marks[1],
+          json.dumps(marks, ensure_ascii=False)[:200])
+    check("空串 fix 计入被丢掉的键", stripped >= 2, str(stripped))
+
+    marks, stripped = llm.parse_marks(payload(good, good2))
+    check("两条都完整时一条不少", len(marks) == 2, str(len(marks)))
+    check("完整批注的 stripped 为 0", stripped == 0, str(stripped))
+
+    try:
+        llm.parse_marks(payload(good, good2, {"quote": "请提前储水"}))
+        whole_rejected = False
+    except llm.LLMError as exc:
+        whole_rejected = exc.code == "shape" and "第 3 条缺 note" in exc.message
+    check("有一条缺字段时整份退回，不留下合法的几条", whole_rejected)
+
+
+def test_incomplete_marks_flow(base_env):
+    """整条缺 note 时，生成流程要失败并指出第几条缺什么，不能少交几条混过去。"""
+    data = tempfile.mkdtemp(prefix="rp-data-")
+    env = dict(base_env)
+    env["REDPEN_FAULT"] = "shape_missing_note"
+    server = Server(data, env)
+    client = Client(server.base)
+    try:
+        client.call("/api/draft", {"text": sample_text()})
+        client.call("/api/brief", {"audience": "家长", "purpose": "知道改期", "worries": []})
+        status, gen = client.call("/api/generate", {"request_id": "shape-note-1"})
+        job = wait_job(client, gen["job"]["id"]) if status == 200 else {}
+        check("缺 note 时任务失败而不是少交几条", job.get("status") == "failed", str(job.get("status")))
+        message = (job.get("error") or {}).get("message") or ""
+        errors = (job.get("error") or {}).get("errors") or []
+        check("失败信息指出是缺 note", "缺 note" in message or any("缺 note" in e for e in errors),
+              (message + " | " + " / ".join(errors))[:200])
+        check("失败信息指出是第几条", "第" in (message + " ".join(errors)),
+              (message + " " + " ".join(errors))[:160])
+        check("重试用满了次数上限才认输", job.get("round") == 3, str(job.get("round")))
+        check("失败后没有生成红笔稿", client.raw("/api/report?version=1")[0] == 404)
+        status, state = client.call("/api/state")
+        check("失败后稿子还在", state.get("state", {}).get("has_draft") is True)
+    finally:
+        server.stop()
+        shutil.rmtree(data, ignore_errors=True)
+
+
+def test_stale_blocks_all(base_env):
+    """改写作目的后，旧结果不能从任何接口再变成「当前有效」，旧版仍按自己的标准回看。"""
+    data = tempfile.mkdtemp(prefix="rp-data-")
+    server = Server(data, base_env)
+    client = Client(server.base)
+    try:
+        brief_a = {"audience": "小学生家长，多数在通勤路上用手机读",
+                   "purpose": "读完知道改到哪天、要怎么回复",
+                   "worries": ["读起来像在推卸责任"]}
+        client.call("/api/draft", {"text": sample_text()})
+        client.call("/api/brief", brief_a)
+        status, gen = client.call("/api/generate", {"request_id": "stale-1"})
+        job = wait_job(client, gen["job"]["id"]) if status == 200 else {}
+        check("作废用例：第 1 版先批出来", job.get("status") == "done",
+              json.dumps(job.get("error"), ensure_ascii=False)[:200])
+        check("作废前 state 说没过期", (client.call("/api/state")[1].get("state") or {})
+              .get("review", {}).get("stale") is False)
+        check("作废前能取第 1 版", client.call("/api/version?n=1")[0] == 200)
+        check("作废前能看报告", client.raw("/api/report?version=1")[0] == 200)
+        check("作废前能下载", client.raw("/api/download?version=1")[0] == 200)
+
+        # 只改受众，不动正文
+        brief_b = {"audience": "区教育局的检查人员", "purpose": "证明学校已经通知到位", "worries": []}
+        status, inv = client.call("/api/brief", brief_b)
+        check("改受众后 brief 报作废", status == 200 and inv.get("invalidated") is True,
+              json.dumps(inv, ensure_ascii=False)[:160])
+
+        status, st = client.call("/api/state")
+        state = st.get("state") or {}
+        check("state 里 review.stale=true", (state.get("review") or {}).get("stale") is True,
+              json.dumps(state.get("review"), ensure_ascii=False)[:160])
+        check("state 里不再带当前视图", "view" not in state)
+
+        status, body = client.call("/api/version?n=1")
+        check("改 brief 后 /api/version?n=1 不再返回批注（409）", status == 409, str(status))
+        check("409 里带 stale 标记和原因",
+              body.get("stale") is True and "作废" in (body.get("message") or ""),
+              json.dumps(body, ensure_ascii=False)[:160])
+        check("改 brief 后 /api/report?version=1 被拒（409）",
+              client.raw("/api/report?version=1")[0] == 409)
+        check("改 brief 后 /api/download?version=1 被拒（409）",
+              client.raw("/api/download?version=1")[0] == 409)
+        check("不带 version 的 /api/report 也被拒",
+              client.raw("/api/report")[0] == 409)
+        check("不带 version 的 /api/download 也被拒",
+              client.raw("/api/download")[0] == 409)
+
+        # 任务接口也不能把旧结果绕回来
+        first_job = (gen.get("job") or {}).get("id")
+        status, jd = client.call("/api/job?id=" + str(first_job))
+        job_now = jd.get("job") or {}
+        check("改 brief 后任务接口不再返回旧结果",
+              status == 200 and "result" not in job_now and job_now.get("stale") is True,
+              json.dumps({k: job_now.get(k) for k in ("stale", "result")}, ensure_ascii=False)[:120])
+
+        # 重新批一次 → 恢复正常
+        status, gen2 = client.call("/api/generate", {"request_id": "stale-2"})
+        job2 = wait_job(client, gen2["job"]["id"]) if status == 200 else {}
+        check("重新批一次能恢复", job2.get("status") == "done",
+              json.dumps(job2.get("error"), ensure_ascii=False)[:200])
+        check("恢复后能再取第 1 版", client.call("/api/version?n=1")[0] == 200)
+        check("恢复后能再下载", client.raw("/api/download?version=1")[0] == 200)
+        status, jd2 = client.call("/api/job?id=" + str(first_job))
+        check("重新批过之后，旧任务的结果不会再冒出来当当前结果",
+              "result" not in (jd2.get("job") or {}),
+              json.dumps(list((jd2.get("job") or {}).keys()), ensure_ascii=False)[:120])
+
+        # 做第 2 版：第 1 版归档后，即使当前版作废，旧版仍可看，且用它自己的写作目的
+        revised = sample_text().replace("我们也很无奈，希望各位家长理解",
+                                        "具体安排由区里统一确定，改期不是学校单方面的决定")
+        status, second = client.call("/api/draft", {"text": revised})
+        check("改一句后收成第 2 版", status == 200 and second.get("version") == 2,
+              json.dumps(second, ensure_ascii=False)[:160])
+        status, gen3 = client.call("/api/generate", {"request_id": "stale-3"})
+        job3 = wait_job(client, gen3["job"]["id"]) if status == 200 else {}
+        check("第 2 版批出来", job3.get("status") == "done",
+              json.dumps(job3.get("error"), ensure_ascii=False)[:200])
+
+        status, inv2 = client.call("/api/brief", {
+            "audience": "完全不同的另一拨读者", "purpose": "另一件事", "worries": []})
+        check("再次改 brief 让第 2 版作废", inv2.get("invalidated") is True,
+              json.dumps(inv2, ensure_ascii=False)[:160])
+        check("当前版（第 2 版）作废后取不到", client.call("/api/version?n=2")[0] == 409)
+        check("当前版作废后下载不到", client.raw("/api/download?version=2")[0] == 409)
+
+        status, old = client.call("/api/version?n=1")
+        check("归档的第 1 版仍可回看", status == 200 and (old.get("view") or {}).get("archived") is True,
+              str(status))
+        old_brief = (old.get("view") or {}).get("brief") or {}
+        # 第 1 版最后一次过闸时用的是 brief_b；现在是「完全不同的另一拨读者」。
+        # 旧版必须拿 brief_b，不能把当前版的标准贴上去。
+        check("旧版用的是它自己的写作目的，不混入当前版",
+              old_brief.get("audience") == brief_b["audience"],
+              json.dumps(old_brief, ensure_ascii=False)[:200])
+        check("旧版没有套用当前版的写作目的",
+              old_brief.get("audience") != "完全不同的另一拨读者")
+        check("旧版知道自己那份写作目的是哪一版存下的",
+              (old.get("view") or {}).get("brief_known") is True)
+        check("归档的第 1 版仍可下载", client.raw("/api/download?version=1")[0] == 200)
+        check("归档的第 1 版仍可看报告", client.raw("/api/report?version=1")[0] == 200)
+    finally:
+        server.stop()
+        shutil.rmtree(data, ignore_errors=True)
+
+
 def test_unconfigured_model():
     """没有模型配置时如实报错，不伪造批注。"""
     data = tempfile.mkdtemp(prefix="rp-data-")
@@ -858,11 +1056,14 @@ def test_doctor():
 def main():
     base_env = {}
     test_prompt_shape()
+    test_parse_marks_shape()
     test_http_error_mapping()
     test_doctor()
     test_main_flow(base_env)
     test_bad_quote(base_env)
     test_shape_failure(base_env)
+    test_incomplete_marks_flow(base_env)
+    test_stale_blocks_all(base_env)
     test_llm_failure_then_retry(base_env)
     test_versions_and_status(base_env)
     test_delete(base_env)
