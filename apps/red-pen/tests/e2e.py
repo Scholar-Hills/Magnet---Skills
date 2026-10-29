@@ -724,6 +724,24 @@ def test_prompt_shape():
           short_msgs[1]["content"][:120])
     check("额度行按主尺报了稿件字数", str(got_units) in short_msgs[1]["content"])
 
+    # 空串 fix 要按「没给改法」处理。真实跑一篇通知时，模型连给四条 "fix": ""，
+    # 引擎按「要么写清怎么改，要么把这个键去掉」退回，三轮都卡在同一句上。
+    marks, stripped = llm.parse_marks(json.dumps({"marks": [
+        {"quote": "本周六上午 9 点", "level": "major", "note": "没写具体日期，读者会记错", "fix": ""},
+        {"quote": "如有疑问请联系物业", "level": "minor", "note": "没说找谁问，读者会卡住",
+         "fix": "请联系物业办公室（电话）"},
+        {"quote": "请提前储水", "level": "remark", "note": "没说储多少，读者可能只接一盆", "fix": "   "},
+    ]}, ensure_ascii=False))
+    check("空串 fix 被当成「没给改法」丢掉",
+          "fix" not in marks[0] and "fix" not in marks[2],
+          json.dumps(marks, ensure_ascii=False)[:200])
+    check("真给了的 fix 一个字都没动", marks[1].get("fix") == "请联系物业办公室（电话）",
+          str(marks[1].get("fix")))
+    check("丢掉的键计入 stripped", stripped >= 2, str(stripped))
+    check("引文和批语不因为 fix 空着被删", len(marks) == 3, str(len(marks)))
+    check("提示词要求「省掉这个键」而不是写空串",
+          "整个省掉" in system["content"] and '空串 ""' in system["content"])
+
     # 被引擎以「超预算」退回时，重试消息要指出该收短 fix、而不是删批注
     retry = llm.build_messages({"draft_text": short, "brief": {"lang": "zh"}},
                                feedback="fix 合计 67 字，超过预算 60 字")
