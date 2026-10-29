@@ -84,6 +84,9 @@ class Server(object):
             "HOST": "127.0.0.1",
             "REDPEN_DATA_DIR": data_dir,
             "REDPEN_ALLOW_MOCK": "1",
+            # 本机可能有带真实 key 的 config.local.json；验收脚本必须与它隔离，
+            # 否则每次跑都真的去调模型，慢且结果不稳。
+            "REDPEN_NO_LOCAL_CONFIG": "1",
             "PYTHONUNBUFFERED": "1",
         })
         env.pop("REDPEN_FAULT", None)
@@ -342,6 +345,8 @@ def test_unconfigured_model():
         for key in ("REDPEN_ALLOW_MOCK", "REDPEN_FAULT", "REDPEN_LLM_BASE_URL",
                     "REDPEN_LLM_API_KEY", "REDPEN_LLM_MODEL"):
             env.pop(key, None)
+        # 本机的 config.local.json 里可能有真 key；这条用例要验的是「一个都没配」。
+        env["REDPEN_NO_LOCAL_CONFIG"] = "1"
         proc = subprocess.Popen([sys.executable, SERVER], cwd=APP_DIR, env=env,
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         base = "http://127.0.0.1:%s" % env["PORT"]
@@ -387,6 +392,28 @@ def test_prompt_shape():
     check("批注语言按 brief 写进提示词", "中文" in system["content"])
     check("正文与写作目的都进了用户消息",
           "各位同事" in user["content"] and "按时提交" in user["content"])
+
+    # 改法合计额度必须来自引擎，不能是应用自己另算一个数。
+    # 这条也来自真实遭遇：106 字的邮件给了六条改法共 67 字，引擎按 60 判超预算，
+    # 连退三轮都卡在同一个数上——模型事先不知道额度，只能猜。
+    sys.path.insert(0, os.path.join(APP_DIR, "engine"))
+    import redpen
+    short = "各位同事：\n本周五前提交报名表，逾期不再受理。谢谢。"
+    expect = redpen.total_fix_budget(redpen.unit_len(short))
+    got_budget, got_units = llm._fix_budget(short)
+    check("提示词里的改法额度等于引擎算的额度", got_budget == expect,
+          "应用 %s vs 引擎 %s" % (got_budget, expect))
+    check("额度行写进了用户消息", "【改法额度】" in user["content"])
+    short_msgs = llm.build_messages({"draft_text": short, "brief": {"lang": "zh"}})
+    check("短稿的额度行带着具体数字", str(expect) in short_msgs[1]["content"],
+          short_msgs[1]["content"][:120])
+    check("额度行按主尺报了稿件字数", str(got_units) in short_msgs[1]["content"])
+
+    # 被引擎以「超预算」退回时，重试消息要指出该收短 fix、而不是删批注
+    retry = llm.build_messages({"draft_text": short, "brief": {"lang": "zh"}},
+                               feedback="fix 合计 67 字，超过预算 60 字")
+    check("重试消息教模型怎么应对预算退回",
+          "预算" in retry[1]["content"] and "条数不用减" in retry[1]["content"])
 
 
 def test_http_error_mapping():
@@ -470,6 +497,8 @@ def test_doctor():
     env = {k: v for k, v in os.environ.items()
            if not k.startswith("REDPEN_")}
     env["REDPEN_DATA_DIR"] = tempfile.mkdtemp(prefix="rp-doctor-")
+    # 本机若有真 key，自检会读它；这条用例要验的是「没配」，必须关掉本地文件。
+    env["REDPEN_NO_LOCAL_CONFIG"] = "1"
     try:
         out = subprocess.run([sys.executable, doctor, "--offline"], cwd=APP_DIR, env=env,
                              capture_output=True, text=True, timeout=60)
