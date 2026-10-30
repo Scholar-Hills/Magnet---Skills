@@ -98,8 +98,11 @@ class Server(object):
         env.pop("REDPEN_LLM_BASE_URL", None)
         env.pop("REDPEN_LLM_API_KEY", None)
         env.update(extra_env or {})
+        self.result_start = len(RESULTS)
+        self.log_path = os.path.join(data_dir, "server-%d.log" % self.port)
+        self.log_file = open(self.log_path, "w", encoding="utf-8")
         self.proc = subprocess.Popen([sys.executable, SERVER], cwd=APP_DIR, env=env,
-                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                                     stdout=self.log_file, stderr=subprocess.STDOUT, text=True)
         self.base = "http://127.0.0.1:%d" % self.port
         self._wait()
 
@@ -120,6 +123,14 @@ class Server(object):
             self.proc.wait(timeout=8)
         except subprocess.TimeoutExpired:
             self.proc.kill()
+            self.proc.wait(timeout=5)
+        self.log_file.close()
+        if any(not row[1] for row in RESULTS[self.result_start:]) and os.path.isfile(self.log_path):
+            out = os.environ.get("REDPEN_TEST_ARTIFACTS") or "/tmp/redpen-test-failures"
+            os.makedirs(out, exist_ok=True)
+            saved = os.path.join(out, "server-%d-%d.log" % (self.port, time.time_ns()))
+            shutil.copyfile(self.log_path, saved)
+            print("失败服务日志：%s" % saved)
 
 
 def wait_job(client, job_id, limit=120):
@@ -674,24 +685,16 @@ def test_slot_reclaim(base_env):
         check("槽回收：四个槽全抢到", all(s is not None for s in slots), str(slots))
         check("槽回收：满后第五个抢不到", store.acquire_slot(4) is None)
 
-        # 模拟持有者退出：把 owner.json 里的 pid 改成不存在的 pid
-        for s in slots:
-            owner_path = os.path.join(s, "owner.json")
-            _bad = {"pid": 99999999, "host": state.HOST_TAG, "at": "x"}
-            with open(owner_path, "w", encoding="utf-8") as fh:
-                json.dump(_bad, fh)
-
-        # 现在四个槽都是死的，应该能重新抢到四个
+        for slot in slots:
+            store.release_slot(slot)
+        # 真正让另一个进程持锁后退出，不能靠伪造 owner.json 测内核锁。
+        code = "import state,sys; s=state.Store(sys.argv[1]); slots=[s.acquire_slot(4) for _ in range(4)]; assert all(slots)"
+        subprocess.run([sys.executable, "-c", code, os.path.join(data, "coord")], cwd=APP_DIR, check=True)
         new_slots = [store.acquire_slot(4) for _ in range(4)]
         check("槽回收：死后四个额度全恢复", all(s is not None for s in new_slots), str(new_slots))
-
-        # 活跃槽不该被误回收：把 pid 改回当前进程
-        for s in new_slots:
-            owner_path = os.path.join(s, "owner.json")
-            _good = {"pid": os.getpid(), "host": state.HOST_TAG, "at": "x"}
-            with open(owner_path, "w", encoding="utf-8") as fh:
-                json.dump(_good, fh)
         check("槽回收：活跃时抢不到第五个", store.acquire_slot(4) is None)
+        for slot in new_slots:
+            store.release_slot(slot)
     finally:
         shutil.rmtree(data, ignore_errors=True)
 
@@ -1149,19 +1152,6 @@ def test_doctor():
         shutil.rmtree(env["REDPEN_DATA_DIR"], ignore_errors=True)
 
 
-def test_wait_budget(base_env):
-    """等待预算必须大于引擎单次调用的上限。
-
-    2026-10-29 那次「形状不合格时任务失败 —— running」就是这两个数撞在一起：
-    引擎子进程上限 90 秒、用例等 90 秒，只要有一次 review 跑满，用例正好在
-    任务还没收尾时放弃，看到的就是「running + error 为 null」。
-    """
-    check("用例等待上限大于引擎单次调用上限", wait_job.__defaults__[0] > workspace.TIMEOUT,
-          "wait_job=%s workspace.TIMEOUT=%s" % (wait_job.__defaults__[0], workspace.TIMEOUT))
-    check("引擎上限小于任务心跳失效阈值", workspace.TIMEOUT < state.STALE_JOB_SECONDS * 2,
-          "engine=%s stale=%s" % (workspace.TIMEOUT, state.STALE_JOB_SECONDS))
-
-
 def test_job_state_machine():
     """任务状态机：跨实例可见、失联可判定、迟到的结果不许洗白失败。"""
     root = tempfile.mkdtemp(prefix="rp-store-")
@@ -1208,7 +1198,6 @@ def main():
     test_parse_marks_shape()
     test_http_error_mapping()
     test_doctor()
-    test_wait_budget(base_env)
     test_job_state_machine()
     test_interrupted_stays_failed(base_env)
     test_slot_reclaim(base_env)

@@ -1,0 +1,15 @@
+*
+!Dockerfile
+!server.py
+!state.py
+!workspace.py
+!llm.py
+!engine_bridge.py
+!engine/
+!engine/**
+!static/
+!static/**
+!scripts/
+!scripts/doctor.py
+**/__pycache__
+**/*.pyc

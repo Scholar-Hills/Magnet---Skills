@@ -1,0 +1,22 @@
+services:
+  red-pen:
+    build: .
+    restart: unless-stopped
+    init: true
+    env_file:
+      - .env
+    environment:
+      REDPEN_ENV: production
+      REDPEN_NO_LOCAL_CONFIG: "1"
+      REDPEN_DATA_DIR: /data
+    ports:
+      - "127.0.0.1:8787:8787"
+    volumes:
+      - redpen-data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    stop_grace_period: 20s
+
+volumes:
+  redpen-data:

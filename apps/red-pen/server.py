@@ -21,6 +21,8 @@ import shutil
 import threading
 import time
 import traceback
+from functools import wraps
+import hashlib
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -31,6 +33,13 @@ from workspace import EngineError, Workspace
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(APP_DIR, "static")
+_build = hashlib.sha256()
+for _relative in ("server.py", "state.py", "workspace.py", "llm.py", "engine_bridge.py",
+                  "engine/redpen.py", "engine/anchor.py", "engine/banned_words.py",
+                  "static/app.js", "static/index.html", "static/styles.css"):
+    with open(os.path.join(APP_DIR, _relative), "rb") as _source:
+        _build.update(_relative.encode() + b"\0" + _source.read())
+BUILD_ID = _build.hexdigest()[:12]
 DATA_DIR = os.environ.get("REDPEN_DATA_DIR") or os.path.join(APP_DIR, ".data")
 SESSION_DIR = os.path.join(DATA_DIR, "sessions")
 
@@ -149,16 +158,45 @@ def _check_alive(job):
 
     如果已经被判终态，同步到内存对象并返回 False，让调用方停止继续写入。
     """
-    current = STORE.get_job(job["sid"], job["id"], sweep=False)
-    if current and current.get("status") not in (None, "running"):
+    current = STORE.get_job(job["sid"], job["id"])
+    if current is None:
+        job.update(status="failed", error={"code": "deleted", "message": "任务已删除。"})
+        return False
+    if current.get("status") not in (None, "running"):
         job.update(current)
         return False
     return True
 
 
+def _recover(ws, sid):
+    def committed(jid):
+        job = STORE.get_job(sid, jid)
+        if job and job["status"] == "done":
+            return True
+        if job and job["status"] == "running":
+            STORE.finish_job(job, "failed", error={"code": "interrupted", "errors": [],
+                             "warnings": [], "message": "保存结果时服务中断，原稿和之前的批注已保留，可以重试。"})
+        return False
+    ws.recover_publication(committed)
+
+
 def run_job(job, ws):
+    """引擎只写隔离副本；最终保存与任务成功在同一段互斥区完成。"""
+    with STORE.acquire_session(job["sid"] + ".view"):
+        _recover(ws, job["sid"])
+    try:
+        with ws.staged() as candidate:
+            _run_candidate(job, candidate, ws)
+    finally:
+        with STORE.acquire_session(job["sid"] + ".view"):
+            _recover(ws, job["sid"])
+
+
+def _run_candidate(job, ws, live):
     """真实阶段：读稿 → 调模型 → 过闸 → 出报告。每一步都有引擎或网络调用的实际结果。"""
     try:
+        if not _check_alive(job):
+            return
         # 1 读取稿件：重新拿一次上下文包，保证 context_hash 来自引擎而不是上一屏的缓存
         set_stage(job, 0, "active")
         ctx = ws.context()
@@ -168,6 +206,8 @@ def run_job(job, ws):
         feedback = None
         last = None
         for attempt in range(1, MAX_ROUNDS + 1):
+            if not _check_alive(job):
+                return
             job["round"] = attempt
             set_stage(job, 1, "active", "第 %d 轮" % attempt if attempt > 1 else "")
             try:
@@ -199,14 +239,7 @@ def run_job(job, ws):
             review = ws.review(marks, ctx["context_hash"])
             last = review
 
-            # review 写入了 marks.json；如果此时已被中断，要清理掉避免结果对外暴露
             if not _check_alive(job):
-                try:
-                    marks_path = os.path.join(ws.root, "marks.json")
-                    if os.path.exists(marks_path):
-                        os.unlink(marks_path)
-                except OSError:
-                    pass
                 return
 
             if review["ok"]:
@@ -225,7 +258,7 @@ def run_job(job, ws):
 
         # 4 整理红笔稿
         set_stage(job, 3, "active")
-        if not os.path.isdir(ws.root):
+        if not os.path.isdir(live.root):
             raise JobFailure("这一篇已经被删掉了，这次批注不再写回。")
         if not _check_alive(job):
             return
@@ -240,7 +273,10 @@ def run_job(job, ws):
         payload["rounds"] = job["round"]
         payload["stats"] = ws.stats()["lines"]
         set_stage(job, 3, "done", "%d 条批注 · 钉住 %d 条" % (payload["total"], payload["anchored_count"]))
-        STORE.finish_job(job, "done", result=payload)
+        with STORE.acquire_session(job["sid"] + ".view"):
+            STORE.finish_job(job, "done", result=payload,
+                             publish=lambda: live.publish_from(ws, job["id"]))
+            _recover(live, job["sid"])
     except JobFailure as exc:
         _fail(job, {"message": exc.message, "errors": exc.errors, "warnings": exc.warnings})
     except llm.LLMError as exc:
@@ -391,6 +427,24 @@ def write_status(root, data):
 
 # ---------------------------------------------------------------- HTTP
 
+def _view_locked(fn):
+    @wraps(fn)
+    def call(self, *args, **kwargs):
+        sid = self._sid()
+        with STORE.acquire_session(sid + ".view"):
+            _recover(Workspace(session_root(sid)), sid)
+            return fn(self, *args, **kwargs)
+    return call
+
+
+def _creation_locked(fn):
+    @wraps(fn)
+    def call(self, *args, **kwargs):
+        with STORE.acquire_session(self._sid() + ".create", wait=5):
+            return fn(self, *args, **kwargs)
+    return call
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "redpen-app/1.0"
     protocol_version = "HTTP/1.1"
@@ -405,11 +459,14 @@ class Handler(BaseHTTPRequestHandler):
         return None
 
     def _sid(self):
+        if getattr(self, "_request_sid", None):
+            return self._request_sid
         sid = self._cookie_sid()
         if sid:
             return sid
         sid = secrets.token_hex(16)
         self._new_sid = sid
+        self._request_sid = sid
         return sid
 
     def _send(self, code, body, content_type="application/json; charset=utf-8", extra=None):
@@ -499,6 +556,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         self._body_read = False
+        self._request_sid = self._new_sid = None
+        self._clear_sid = False
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         query = urllib.parse.parse_qs(parsed.query)
@@ -518,7 +577,7 @@ class Handler(BaseHTTPRequestHandler):
             if path in ("/api/report", "/api/download"):
                 return self._report(query, download=path.endswith("download"))
             if path == "/healthz":
-                return self._json(200, {"ok": True})
+                return self._json(200, {"ok": True, "build": BUILD_ID})
             return self._error(404, "没有这个地址。")
         except Exception:
             traceback.print_exc()
@@ -526,6 +585,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         self._body_read = False
+        self._request_sid = self._new_sid = None
+        self._clear_sid = False
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         try:
@@ -572,6 +633,7 @@ class Handler(BaseHTTPRequestHandler):
         root = ensure_session_dir(sid)
         return sid, root, Workspace(root)
 
+    @_view_locked
     def _bootstrap(self):
         sid, root, ws = self._ws()
         sample_path = os.path.join(STATIC_DIR, "sample-notice.txt")
@@ -594,6 +656,7 @@ class Handler(BaseHTTPRequestHandler):
                 manifest = json.load(fh)
         return self._json(200, {
             "ok": True,
+            "build": BUILD_ID,
             "model": llm.status(),
             "engine": {"ready": engine_bridge.engine_ready(),
                        "commit": (manifest.get("commit") or "")[:12]},
@@ -640,6 +703,7 @@ class Handler(BaseHTTPRequestHandler):
             payload["review"] = {"exists": False}
         return payload
 
+    @_view_locked
     def _state(self):
         _sid, _root, ws = self._ws()
         return self._json(200, {"ok": True, "state": self._state_payload(ws)})
@@ -659,7 +723,10 @@ class Handler(BaseHTTPRequestHandler):
         sid, _root, ws = self._ws()
         if not rate_ok(("draft", sid), *RATE["draft"]):
             return self._error(429, "交稿太频繁了，休息一下再试。")
-        with session_lock(sid):
+        with session_lock(sid), STORE.acquire_session(sid + ".view"):
+            _recover(ws, sid)
+            if not os.path.isdir(ws.root):
+                return self._error(409, "这次访问的稿件已经删除，请刷新后重新交稿。")
             try:
                 created, note = ws.init_text(text)
             except EngineError as exc:
@@ -695,7 +762,10 @@ class Handler(BaseHTTPRequestHandler):
         if not rate_ok(("brief", sid), *RATE["brief"]):
             return self._error(429, "改得太频繁了，稍后再试。")
         lang = data.get("lang") if data.get("lang") in ("zh", "en") else _guess_lang(ws.raw_draft())
-        with session_lock(sid):
+        with session_lock(sid), STORE.acquire_session(sid + ".view"):
+            _recover(ws, sid)
+            if not ws.exists() or ws.raw_draft() is None:
+                return self._error(409, "稿件已经删除，请重新交稿。")
             before = ws.record()
             brief = ws.set_brief({"audience": audience, "purpose": purpose,
                                   "worries": worries, "lang": lang})
@@ -739,6 +809,8 @@ class Handler(BaseHTTPRequestHandler):
         slot = None
         try:
             with STORE.acquire_session(sid + ".create", wait=15):
+                if not ws.exists() or ws.raw_draft() is None:
+                    return self._error(409, "稿件已经删除，请重新交稿。")
                 existing = job_for(sid, request_id)
                 if existing:
                     return self._json(200, {"ok": True, "job": public_job(existing), "reused": True})
@@ -778,6 +850,7 @@ class Handler(BaseHTTPRequestHandler):
         threading.Thread(target=worker, daemon=True).start()
         return self._json(200, {"ok": True, "job": public_job(job), "reused": False})
 
+    @_view_locked
     def _job(self, query):
         job_id = (query.get("id") or [""])[0]
         sid = self._sid()
@@ -799,6 +872,7 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(200, {"ok": True, "job": data})
 
     # -------------------------------------------------- 旧版视图与处理状态
+    @_view_locked
     def _version(self, query):
         _sid, _root, ws = self._ws()
         raw_version = (query.get("n") or [""])[0]
@@ -827,6 +901,7 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(200, {"ok": True, "view": view,
                                 "mark_status": read_status(ws.root).get(str(version), {})})
 
+    @_view_locked
     def _marks_status(self):
         """用户自己标的「改过了／不打算改」——只存会话，不写进引擎的 marks.json。"""
         data = self._body()
@@ -856,6 +931,7 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(200, {"ok": True, "version": raw_version, "marks": clean})
 
     # -------------------------------------------------- 删除
+    @_creation_locked
     def _delete_session(self):
         """把这次访问的全部东西删掉：稿件、写作目的、批注、下载件、处理状态。
 
@@ -879,7 +955,7 @@ class Handler(BaseHTTPRequestHandler):
         except TimeoutError:
             return self._error(409, "这一稿正在批注，等它结束再删。")
         try:
-            with lock:
+            with lock, STORE.acquire_session(sid + ".view"):
                 if running_job(sid):
                     return self._error(409, "这一稿正在批注，等它结束再删。")
                 shutil.rmtree(root)
@@ -893,6 +969,7 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(200, {"ok": True, "deleted": True})
 
     # -------------------------------------------------- 报告与下载
+    @_view_locked
     def _report(self, query, download=False):
         sid, _root, ws = self._ws()
         if not ws.exists():

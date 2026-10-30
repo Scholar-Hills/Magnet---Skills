@@ -8,9 +8,14 @@
 
 import json
 import os
+from contextlib import contextmanager
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
+
+from state import _write_json_atomic
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 ENGINE = os.path.join(APP_DIR, "engine", "redpen.py")
@@ -49,6 +54,79 @@ class Workspace(object):
     def __init__(self, root):
         self.root = root
         self.dir = os.path.join(root, "drafts", SLUG)
+
+    @contextmanager
+    def staged(self):
+        """在隔离副本校验，失败不会覆盖用户已有的成功结果。"""
+        with tempfile.TemporaryDirectory(prefix=".run-", dir=self.root) as folder:
+            shutil.copytree(self.root, folder, dirs_exist_ok=True,
+                            ignore=shutil.ignore_patterns(".run-*", ".publication*"))
+            yield Workspace(folder)
+
+    def _output_paths(self, candidate):
+        paths = [os.path.join("drafts", SLUG, name) for name in
+                 ("marks.json", "review.html", "inbox/marks.json",
+                  "brief-history/v%d.json" % self.version())]
+        history = os.path.join(candidate.dir, "history")
+        if os.path.isdir(history):
+            paths.extend(os.path.join("drafts", SLUG, "history", name)
+                         for name in sorted(os.listdir(history))
+                         if name.startswith("review-") and name.endswith(".json"))
+        return paths
+
+    @staticmethod
+    def _copy_atomic(source, target):
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        fd, temporary = tempfile.mkstemp(prefix=".publish-", dir=os.path.dirname(target))
+        try:
+            with os.fdopen(fd, "wb") as dst, open(source, "rb") as src:
+                shutil.copyfileobj(src, dst)
+                dst.flush()
+                os.fsync(dst.fileno())
+            os.replace(temporary, target)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+
+    def publish_from(self, candidate, job_id):
+        """调用方持有结果读写锁和任务事务锁；先保留可恢复的提交日志。"""
+        backup = os.path.join(self.root, ".publication-backup")
+        if os.path.exists(os.path.join(self.root, ".publication.json")):
+            raise EngineError("上一次保存尚未恢复，请重试。")
+        shutil.rmtree(backup, ignore_errors=True)
+        os.makedirs(backup)
+        files = {}
+        for relative in self._output_paths(candidate):
+            target = os.path.join(self.root, relative)
+            files[relative] = os.path.isfile(target)
+            if files[relative]:
+                self._copy_atomic(target, os.path.join(backup, relative))
+        _write_json_atomic(os.path.join(self.root, ".publication.json"),
+                           {"job_id": job_id, "files": files})
+        for relative in files:
+            source, target = os.path.join(candidate.root, relative), os.path.join(self.root, relative)
+            if os.path.isfile(source):
+                self._copy_atomic(source, target)
+            elif os.path.isfile(target):
+                os.unlink(target)
+
+    def recover_publication(self, committed):
+        """读写前恢复进程中断的保存；只有任务已完成才保留新产物。"""
+        journal = os.path.join(self.root, ".publication.json")
+        if not os.path.isfile(journal):
+            return
+        with open(journal, encoding="utf-8") as fh:
+            record = json.load(fh)
+        backup = os.path.join(self.root, ".publication-backup")
+        if not committed(record["job_id"]):
+            for relative, existed in record["files"].items():
+                target = os.path.join(self.root, relative)
+                if existed:
+                    self._copy_atomic(os.path.join(backup, relative), target)
+                elif os.path.isfile(target):
+                    os.unlink(target)
+        os.unlink(journal)
+        shutil.rmtree(backup, ignore_errors=True)
 
     # ------------------------------------------------------------ 基础
     def _run(self, args, stdin=None, timeout=TIMEOUT):
@@ -128,14 +206,12 @@ class Workspace(object):
         return os.path.join(self.dir, "brief-history", "v%d.json" % version)
 
     def save_brief_snapshot(self, version, brief):
-        if not brief:
-            return None
         folder = os.path.join(self.dir, "brief-history")
         os.makedirs(folder, exist_ok=True)
         path = self.brief_snapshot_path(version)
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(brief, fh, ensure_ascii=False, indent=2)
+            json.dump(brief or {}, fh, ensure_ascii=False, indent=2)
         os.replace(tmp, path)
         return path
 
