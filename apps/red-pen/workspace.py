@@ -10,12 +10,23 @@ import json
 import os
 import subprocess
 import sys
+import time
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 ENGINE = os.path.join(APP_DIR, "engine", "redpen.py")
 
 SLUG = "draft-01"
-TIMEOUT = 90
+TIMEOUT = 60
+# 超过这个秒数就把子进程耗时打进日志：正常一次 review 是 0.1~1 秒，
+# 变慢时要能和「任务处理缺陷」区分开，所以留一条时间线。
+SLOW_ENGINE_SECONDS = 5.0
+
+
+def _note(what, args, elapsed, rc):
+    """脱敏的诊断行：只有子命令名、耗时、退出码、pid，没有正文。"""
+    print("[engine] %s：%s 用时 %.2fs rc=%s pid=%d"
+          % (what, args[0] if args else "?", elapsed, "-" if rc is None else rc, os.getpid()),
+          file=sys.stderr, flush=True)
 
 
 class EngineError(Exception):
@@ -45,11 +56,19 @@ class Workspace(object):
             raise EngineError("引擎脚本缺失：apps/red-pen/engine/redpen.py 不在。"
                               "先跑 python3 scripts/sync_engine.py。")
         cmd = [sys.executable, ENGINE] + args
+        started = time.time()
         try:
             proc = subprocess.run(cmd, cwd=self.root, input=stdin, text=True,
                                   capture_output=True, timeout=timeout, env=_env())
         except subprocess.TimeoutExpired:
+            elapsed = time.time() - started
+            # 超时也要留下证据：哪个子命令、跑了多久、pid 是谁。
+            _note("超时", args, elapsed, None)
             raise EngineError("校验器运行超时（%d 秒），请重试。" % timeout)
+        elapsed = time.time() - started
+        self.last_run = {"cmd": args[0], "rc": proc.returncode, "seconds": round(elapsed, 2)}
+        if elapsed >= SLOW_ENGINE_SECONDS or proc.returncode != 0:
+            _note("慢/失败", args, elapsed, proc.returncode)
         return proc.returncode, proc.stdout or "", proc.stderr or ""
 
     def _ok(self, rc, out, err, what):

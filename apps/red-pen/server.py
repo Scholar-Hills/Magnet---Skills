@@ -26,6 +26,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import engine_bridge
 import llm
+import state
 from workspace import EngineError, Workspace
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -41,10 +42,10 @@ MAX_BRIEF_FIELD = 300
 MAX_WORRIES = 5
 COOKIE = "rp_sid"
 SID_RE = re.compile(r"^[a-f0-9]{32}$")
-JOB_TIMEOUT = 300
+MAX_CONCURRENT_JOBS = 4
 MAX_ROUNDS = 3          # 首轮 + 最多两次自动修复
 
-# 频率限制：动作 -> (次数, 窗口秒数)。按会话计。
+# 频率限制：动作 -> (次数, 窗口秒数)。按会话计，跨进程共享。
 RATE = {
     "draft": (30, 3600),
     "brief": (30, 3600),
@@ -53,13 +54,9 @@ RATE = {
 }
 IP_RATE = (60, 3600)
 
-JOBS = {}
-JOBS_LOCK = threading.Lock()
-RATE_HITS = {}
-RATE_LOCK = threading.Lock()
-SESSION_LOCKS = {}
-SESSION_LOCKS_LOCK = threading.Lock()
-JOB_SLOTS = threading.Semaphore(4)
+# 任务、写锁、额度、限流全部落在共享盘上：线上是多个进程看同一块盘，
+# 进程内的字典在另一个进程里是空的（这正是线上轮询 404 的来源）。
+STORE = state.Store(os.path.join(DATA_DIR, "coord"))
 
 STAGES = ("读取稿件", "分析表达", "校验引用", "整理红笔稿")
 
@@ -94,75 +91,55 @@ def session_has_content(root):
     return False
 
 
-def session_lock(sid):
-    with SESSION_LOCKS_LOCK:
-        lock = SESSION_LOCKS.get(sid)
-        if lock is None:
-            lock = threading.Lock()
-            SESSION_LOCKS[sid] = lock
-        return lock
+def session_lock(sid, wait=None):
+    """跨进程的会话写锁。用 mkdir 做互斥，见 state.py 里的说明。"""
+    if wait is None:
+        return STORE.acquire_session(sid)
+    return STORE.acquire_session(sid, wait=wait)
 
 
 def rate_ok(key, limit, window):
-    now = time.time()
-    with RATE_LOCK:
-        hits = [t for t in RATE_HITS.get(key, []) if now - t < window]
-        if len(hits) >= limit:
-            RATE_HITS[key] = hits
-            return False
-        hits.append(now)
-        RATE_HITS[key] = hits
-        return True
+    bucket, sid = key
+    return STORE.hit_rate(bucket, sid, limit, window)
 
 
 # ---------------------------------------------------------------- 任务
 
 def new_job(sid, request_id):
-    job = {
-        "id": secrets.token_hex(8),
-        "sid": sid,
-        "request_id": request_id,
-        "status": "running",
-        "stages": [{"name": name, "state": "pending", "detail": ""} for name in STAGES],
-        "round": 1,
-        "error": None,
-        "result": None,
-        "simulated": False,
-        "started": time.time(),
-    }
-    with JOBS_LOCK:
-        JOBS[job["id"]] = job
-    return job
+    job, created = STORE.create_job(sid, request_id, STAGES)
+    return job, created
 
 
 def job_for(sid, request_id):
-    with JOBS_LOCK:
-        for job in JOBS.values():
-            if job["sid"] == sid and request_id and job["request_id"] == request_id:
-                return job
-    return None
+    job = STORE.job_for_request(sid, request_id)
+    return job
 
 
 def running_job(sid):
-    with JOBS_LOCK:
-        for job in JOBS.values():
-            if job["sid"] == sid and job["status"] == "running":
-                return job
-    return None
+    return STORE.running_job(sid)
 
 
 def set_stage(job, index, state, detail=""):
     job["stages"][index]["state"] = state
     if detail:
         job["stages"][index]["detail"] = detail
+    # 阶段要立刻落到共享盘：轮询可能落在另一个进程上。
+    STORE.update_job(job)
 
 
 def public_job(job):
     data = {k: job[k] for k in ("id", "status", "stages", "round", "error", "simulated")}
-    data["elapsed"] = round(time.time() - job["started"], 1)
+    end = job.get("finished") or time.time()
+    data["elapsed"] = round(end - job["started"], 1)
     if job["status"] == "done":
         data["result"] = job["result"]
     return data
+
+
+def _heartbeat(sid, job_id, stop):
+    """任务活着就一直刷新心跳；进程被杀，心跳自然停。"""
+    while not stop.wait(2.0):
+        STORE.beat(sid, job_id)
 
 
 # ---------------------------------------------------------------- 生成流程
@@ -220,6 +197,8 @@ def run_job(job, ws):
 
         # 4 整理红笔稿
         set_stage(job, 3, "active")
+        if not os.path.isdir(ws.root):
+            raise JobFailure("这一篇已经被删掉了，这次批注不再写回。")
         record = ws.record()
         if record is None:
             raise JobFailure("校验通过了但读不到 marks.json，请重试。")
@@ -231,35 +210,24 @@ def run_job(job, ws):
         payload["rounds"] = job["round"]
         payload["stats"] = ws.stats()["lines"]
         set_stage(job, 3, "done", "%d 条批注 · 钉住 %d 条" % (payload["total"], payload["anchored_count"]))
-        job["result"] = payload
-        job["status"] = "done"
+        STORE.finish_job(job, "done", result=payload)
     except JobFailure as exc:
-        job["status"] = "failed"
-        job["error"] = {"message": exc.message, "errors": exc.errors, "warnings": exc.warnings}
-        for stage in job["stages"]:
-            if stage["state"] == "active":
-                stage["state"] = "failed"
+        _fail(job, {"message": exc.message, "errors": exc.errors, "warnings": exc.warnings})
     except llm.LLMError as exc:
-        job["status"] = "failed"
-        job["error"] = {"message": exc.message, "code": exc.code, "errors": [], "warnings": []}
-        for stage in job["stages"]:
-            if stage["state"] == "active":
-                stage["state"] = "failed"
+        _fail(job, {"message": exc.message, "code": exc.code, "errors": [], "warnings": []})
     except EngineError as exc:
-        job["status"] = "failed"
-        job["error"] = {"message": exc.message, "detail": exc.detail, "errors": [], "warnings": []}
-        for stage in job["stages"]:
-            if stage["state"] == "active":
-                stage["state"] = "failed"
+        _fail(job, {"message": exc.message, "detail": exc.detail, "errors": [], "warnings": []})
     except Exception:
         traceback.print_exc()
-        job["status"] = "failed"
-        job["error"] = {"message": "服务端出了意外错误，输入还在，可以重试。", "errors": [], "warnings": []}
-        for stage in job["stages"]:
-            if stage["state"] == "active":
-                stage["state"] = "failed"
-    finally:
-        job["finished"] = time.time()
+        _fail(job, {"message": "服务端出了意外错误，输入还在，可以重试。", "errors": [], "warnings": []})
+
+
+def _fail(job, error):
+    """统一的失败收尾：状态、错误、阶段一起落盘。"""
+    for stage in job.get("stages") or []:
+        if stage.get("state") == "active":
+            stage["state"] = "failed"
+    STORE.finish_job(job, "failed", error=error)
 
 
 class JobFailure(Exception):
@@ -721,28 +689,61 @@ class Handler(BaseHTTPRequestHandler):
         sid, _root, ws = self._ws()
         if not ws.exists() or ws.raw_draft() is None:
             return self._error(409, "还没有稿子，先交稿。")
-        brief = ws.read_brief() or {}
+
+        # 快路径：同一个 request_id 之前建过，或者已经有任务在跑，直接返回。
         existing = job_for(sid, request_id)
         if existing:
             return self._json(200, {"ok": True, "job": public_job(existing), "reused": True})
         running = running_job(sid)
         if running:
             return self._json(200, {"ok": True, "job": public_job(running), "reused": True})
+
         st = llm.status()
         if not st["configured"]:
             return self._error(503, st["note"], model=st)
         if not rate_ok(("generate", sid), *RATE["generate"]):
             return self._error(429, "这一小时里已经批了太多次，休息一下再试。")
-        if not JOB_SLOTS.acquire(blocking=False):
-            return self._error(503, "现在同时在批的稿件有点多，过一会儿再试。")
-        job = new_job(sid, request_id)
+
+        # 建任务这一步跨进程串行：否则两个进程可能同时判定「没有在跑的任务」，
+        # 于是同一篇稿子被调用两次模型。这把锁只护住「查—占额度—建记录」，很短。
+        slot = None
+        try:
+            with STORE.acquire_session(sid + ".create", wait=15):
+                existing = job_for(sid, request_id)
+                if existing:
+                    return self._json(200, {"ok": True, "job": public_job(existing), "reused": True})
+                running = running_job(sid)
+                if running:
+                    return self._json(200, {"ok": True, "job": public_job(running), "reused": True})
+                slot = STORE.acquire_slot(MAX_CONCURRENT_JOBS)
+                if slot is None:
+                    return self._error(503, "现在同时在批的稿件有点多，过一会儿再试。")
+                job, created = new_job(sid, request_id)
+        except TimeoutError as exc:
+            return self._error(503, str(exc))
+        if not created:
+            STORE.release_slot(slot)
+            return self._json(200, {"ok": True, "job": public_job(job), "reused": True})
 
         def worker():
+            stop = threading.Event()
+            threading.Thread(target=_heartbeat, args=(sid, job["id"], stop), daemon=True).start()
             try:
                 with session_lock(sid):
-                    run_job(job, ws)
+                    if not os.path.isdir(ws.root):
+                        _fail(job, {"message": "这一篇已经被删掉了，这次批注不再写回。",
+                                    "code": "deleted", "errors": [], "warnings": []})
+                    else:
+                        run_job(job, ws)
+            except TimeoutError as exc:
+                _fail(job, {"message": str(exc), "code": "busy", "errors": [], "warnings": []})
+            except Exception:
+                traceback.print_exc()
+                _fail(job, {"message": "服务端出了意外错误，输入还在，可以重试。",
+                            "errors": [], "warnings": []})
             finally:
-                JOB_SLOTS.release()
+                stop.set()
+                STORE.release_slot(slot)
 
         threading.Thread(target=worker, daemon=True).start()
         return self._json(200, {"ok": True, "job": public_job(job), "reused": False})
@@ -750,13 +751,10 @@ class Handler(BaseHTTPRequestHandler):
     def _job(self, query):
         job_id = (query.get("id") or [""])[0]
         sid = self._sid()
-        with JOBS_LOCK:
-            job = JOBS.get(job_id)
+        # 从共享盘读：这条任务可能是另一个进程建的，进程内字典里没有它。
+        job = STORE.get_job(sid, job_id)
         if job is None or job["sid"] != sid:
             return self._error(404, "没有这个任务。")
-        if job["status"] == "running" and time.time() - job["started"] > JOB_TIMEOUT:
-            job["status"] = "failed"
-            job["error"] = {"message": "这个任务超时了，输入还在，可以重试。", "errors": [], "warnings": []}
         data = public_job(job)
         if data.get("result"):
             # 任务结果是那一刻的快照。只有它正好是磁盘上那一份结果时才算「当前有效」；
@@ -842,18 +840,23 @@ class Handler(BaseHTTPRequestHandler):
         root = session_root(sid)
         if not os.path.isdir(root):
             self._clear_sid = True
+            STORE.drop_jobs(sid)
             return self._json(200, {"ok": True, "deleted": False, "message": "这里本来就没有存过东西。"})
         had_content = session_has_content(root)
+        # 拿住写锁再删：别的进程此刻可能正在往里写，删一半会被重新写出来。
         try:
-            shutil.rmtree(root)
-        except OSError as exc:
+            lock = session_lock(sid, wait=5)
+        except TimeoutError:
+            return self._error(409, "这一稿正在批注，等它结束再删。")
+        try:
+            with lock:
+                if running_job(sid):
+                    return self._error(409, "这一稿正在批注，等它结束再删。")
+                shutil.rmtree(root)
+                STORE.drop_jobs(sid)
+        except OSError:
             traceback.print_exc()
             return self._error(500, "删除时出了点问题，稍后再试一次。")
-        with JOBS_LOCK:
-            for job_id in [k for k, v in JOBS.items() if v["sid"] == sid]:
-                JOBS.pop(job_id, None)
-        with SESSION_LOCKS_LOCK:
-            SESSION_LOCKS.pop(sid, None)
         self._clear_sid = True
         if not had_content:
             return self._json(200, {"ok": True, "deleted": False, "message": "这里本来就没有存过东西。"})
@@ -910,6 +913,11 @@ def main():
     server.daemon_threads = True
     print("红笔改稿 · 服务已启动：http://%s:%d" % (HOST, PORT), flush=True)
     print("模型：%s" % llm.status()["note"], flush=True)
+    print("状态目录：%s（pid=%d，host=%s）" % (DATA_DIR, os.getpid(), state.HOST_TAG), flush=True)
+    if llm.is_production() and os.environ.get("REDPEN_ALLOW_MOCK") == "1":
+        print("[警告] 正式环境里 REDPEN_ALLOW_MOCK=1 不生效：线上只认真实模型。", flush=True)
+    if llm.is_production() and not llm.status()["configured"]:
+        print("[警告] 正式环境缺模型配置，生成会明确报未配置，不会退回模拟通道。", flush=True)
     if not engine_bridge.engine_ready():
         print("[警告] engine/ 里缺引擎脚本，先跑 python3 scripts/sync_engine.py", flush=True)
     try:

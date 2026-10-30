@@ -62,6 +62,12 @@ def _read_config_file():
         return {}
 
 
+def is_production():
+    """正式环境：只认真实模型。宁可报「未配置」，也不许退回模拟通道。"""
+    env = (os.environ.get("REDPEN_ENV") or "").strip().lower()
+    return env in ("prod", "production")
+
+
 def config():
     """服务端模型配置。环境变量优先，其次 config.local.json（已在 .gitignore 里）。"""
     file_cfg = _read_config_file()
@@ -73,13 +79,17 @@ def config():
         json_mode = file_cfg.get("json_mode", True)
     else:
         json_mode = json_mode not in ("0", "false", "False", "")
-    allow_mock = os.environ.get("REDPEN_ALLOW_MOCK") == "1" or file_cfg.get("allow_mock") is True
+    production = is_production()
+    # 正式环境里 mock 一律不算数，哪怕环境变量写错了也不会生效。
+    allow_mock = (os.environ.get("REDPEN_ALLOW_MOCK") == "1"
+                  or file_cfg.get("allow_mock") is True) and not production
     return {
         "base_url": base.rstrip("/"),
         "api_key": key,
         "model": model,
         "json_mode": bool(json_mode),
         "allow_mock": allow_mock,
+        "production": production,
     }
 
 
@@ -88,16 +98,18 @@ def status():
     cfg = config()
     if cfg["base_url"] and cfg["api_key"] and cfg["model"]:
         return {"configured": True, "provider": "openai", "model": cfg["model"],
-                "simulated": False, "note": "模型调用走服务端代理，密钥不进浏览器。"}
+                "simulated": False, "production": cfg["production"],
+                "note": "模型调用走服务端代理，密钥不进浏览器。"}
     if cfg["allow_mock"]:
         return {"configured": True, "provider": "mock", "model": "mock",
-                "simulated": True,
+                "simulated": True, "production": False,
                 "note": "当前是模拟通道：批注由本地模板生成，不是模型写的，不能当验收结果。"}
     missing = [name for name, value in (("REDPEN_LLM_BASE_URL", cfg["base_url"]),
                                         ("REDPEN_LLM_API_KEY", cfg["api_key"]),
                                         ("REDPEN_LLM_MODEL", cfg["model"])) if not value]
     # 给访客看的是人话；缺哪几个变量名留在 missing 里，给 scripts/doctor.py 和日志用。
     return {"configured": False, "provider": None, "model": None, "simulated": False,
+            "production": cfg["production"],
             "missing": missing,
             "note": "这个应用还没有接上模型，暂时不能生成批注。校验照常工作，也不会伪造批注。"}
 

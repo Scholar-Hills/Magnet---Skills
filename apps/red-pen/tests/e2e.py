@@ -27,6 +27,10 @@ APP_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SERVER = os.path.join(APP_DIR, "server.py")
 SAMPLE = os.path.join(APP_DIR, "static", "sample-notice.txt")
 
+sys.path.insert(0, APP_DIR)
+import state
+import workspace
+
 RESULTS = []
 
 
@@ -118,7 +122,7 @@ class Server(object):
             self.proc.kill()
 
 
-def wait_job(client, job_id, limit=90):
+def wait_job(client, job_id, limit=120):
     deadline = time.time() + limit
     job = None
     while time.time() < deadline:
@@ -1053,12 +1057,67 @@ def test_doctor():
         shutil.rmtree(env["REDPEN_DATA_DIR"], ignore_errors=True)
 
 
+def test_wait_budget(base_env):
+    """等待预算必须大于引擎单次调用的上限。
+
+    2026-10-29 那次「形状不合格时任务失败 —— running」就是这两个数撞在一起：
+    引擎子进程上限 90 秒、用例等 90 秒，只要有一次 review 跑满，用例正好在
+    任务还没收尾时放弃，看到的就是「running + error 为 null」。
+    """
+    check("用例等待上限大于引擎单次调用上限", wait_job.__defaults__[0] > workspace.TIMEOUT,
+          "wait_job=%s workspace.TIMEOUT=%s" % (wait_job.__defaults__[0], workspace.TIMEOUT))
+    check("引擎上限小于任务心跳失效阈值", workspace.TIMEOUT < state.STALE_JOB_SECONDS * 2,
+          "engine=%s stale=%s" % (workspace.TIMEOUT, state.STALE_JOB_SECONDS))
+
+
+def test_job_state_machine():
+    """任务状态机：跨实例可见、失联可判定、迟到的结果不许洗白失败。"""
+    root = tempfile.mkdtemp(prefix="rp-store-")
+    try:
+        a = state.Store(root)
+        b = state.Store(root)
+        job, created = a.create_job("sid-x", "req-1", ("一", "二"))
+        check("建任务：第一次是自己建的", created is True)
+        same, created2 = b.create_job("sid-x", "req-1", ("一", "二"))
+        check("建任务：另一个实例拿到同一条记录", same["id"] == job["id"] and created2 is False)
+        check("建任务：跨实例查得到", b.get_job("sid-x", job["id"])["id"] == job["id"])
+
+        job["stages"][0]["state"] = "done"
+        a.update_job(job)
+        check("阶段更新：另一个实例立刻看得到",
+              b.get_job("sid-x", job["id"])["stages"][0]["state"] == "done")
+
+        # 心跳停了 -> 判定中断
+        os.utime(a._beat_path("sid-x", job["id"]), (0, 0))
+        swept = b.get_job("sid-x", job["id"])
+        check("失联：心跳停了就判中断", swept["status"] == "failed", swept["status"])
+        check("失联：说清是中断而不是模型问题",
+              "中断" in (swept["error"] or {}).get("message", ""), (swept["error"] or {}).get("message", "")[:60])
+        check("失联：标记 interrupted", swept.get("interrupted") is True)
+
+        # 迟到的成功结果不能把「已中断」改回「完成」
+        late = dict(swept)
+        late["status"] = "running"
+        a.finish_job(late, "done", result={"total": 3})
+        after = b.get_job("sid-x", job["id"])
+        check("迟到结果：失败状态没被洗成完成", after["status"] == "failed", after["status"])
+        check("迟到结果：结果被丢弃", not after.get("result"))
+        check("迟到结果：留了痕迹", after.get("discarded_result") is True)
+
+        a.drop_jobs("sid-x")
+        check("删会话：任务记录一起清掉", b.get_job("sid-x", job["id"]) is None)
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def main():
     base_env = {}
     test_prompt_shape()
     test_parse_marks_shape()
     test_http_error_mapping()
     test_doctor()
+    test_wait_budget(base_env)
+    test_job_state_machine()
     test_main_flow(base_env)
     test_bad_quote(base_env)
     test_shape_failure(base_env)
