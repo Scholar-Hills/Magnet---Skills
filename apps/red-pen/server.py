@@ -822,15 +822,19 @@ class Handler(BaseHTTPRequestHandler):
                     return self._error(503, "现在同时在批的稿件有点多，过一会儿再试。")
                 job, created = new_job(sid, request_id)
         except TimeoutError as exc:
+            STORE.release_slot(slot)
             return self._error(503, str(exc))
+        except BaseException:
+            STORE.release_slot(slot)
+            raise
         if not created:
             STORE.release_slot(slot)
             return self._json(200, {"ok": True, "job": public_job(job), "reused": True})
 
         def worker():
             stop = threading.Event()
-            threading.Thread(target=_heartbeat, args=(sid, job["id"], stop), daemon=True).start()
             try:
+                threading.Thread(target=_heartbeat, args=(sid, job["id"], stop), daemon=True).start()
                 with session_lock(sid):
                     if not os.path.isdir(ws.root):
                         _fail(job, {"message": "这一篇已经被删掉了，这次批注不再写回。",
@@ -847,7 +851,15 @@ class Handler(BaseHTTPRequestHandler):
                 stop.set()
                 STORE.release_slot(slot)
 
-        threading.Thread(target=worker, daemon=True).start()
+        try:
+            threading.Thread(target=worker, daemon=True).start()
+        except Exception:
+            try:
+                _fail(job, {"message": "任务暂时无法启动，稿件已保留，请稍后重试。",
+                            "code": "startup", "errors": [], "warnings": []})
+            finally:
+                STORE.release_slot(slot)
+            return self._error(503, "任务暂时无法启动，请稍后重试。")
         return self._json(200, {"ok": True, "job": public_job(job), "reused": False})
 
     @_view_locked

@@ -7,6 +7,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -180,6 +181,49 @@ class PublicationReliability(unittest.TestCase):
         code, data = self.handler({})._bootstrap()
         self.assertEqual(code, 200)
         self.assertRegex(data.get("build", ""), r"^[a-f0-9]{12}$")
+
+    def test_failed_job_creation_releases_admission_slot(self):
+        with patch.object(self.server, "new_job", side_effect=OSError("模拟磁盘写入失败")), \
+                patch.object(self.server, "MAX_CONCURRENT_JOBS", 1):
+            with self.assertRaises(OSError):
+                self.handler({"request_id": "disk-failure"})._generate()
+        slot = self.store.acquire_slot(1)
+        self.addCleanup(self.store.release_slot, slot)
+        self.assertIsNotNone(slot, "创建失败必须归还并发额度")
+
+    def test_failed_worker_start_releases_slot_and_fails_job(self):
+        with patch.object(threading.Thread, "start", side_effect=RuntimeError("无法创建线程")), \
+                patch.object(self.server, "MAX_CONCURRENT_JOBS", 1):
+            result = self.handler({"request_id": "thread-failure"})._generate()
+        self.assertEqual(result[0], 503)
+        slot = self.store.acquire_slot(1)
+        self.addCleanup(self.store.release_slot, slot)
+        self.assertIsNotNone(slot)
+        self.assertEqual(self.store.job_for_request("s", "thread-failure")["status"], "failed")
+
+    def test_failed_heartbeat_start_releases_slot(self):
+        original = threading.Thread.start
+        attempted = threading.Event()
+
+        def start(thread):
+            if getattr(thread, "_target", None) == self.server._heartbeat:
+                attempted.set()
+                raise RuntimeError("无法创建心跳线程")
+            return original(thread)
+
+        with patch.object(threading.Thread, "start", start), patch.object(self.server, "MAX_CONCURRENT_JOBS", 1):
+            self.handler({"request_id": "heartbeat-failure"})._generate()
+            self.assertTrue(attempted.wait(3))
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                job = self.store.job_for_request("s", "heartbeat-failure")
+                if job["status"] == "failed":
+                    break
+                time.sleep(.01)
+        self.assertEqual(job["status"], "failed")
+        slot = self.store.acquire_slot(1)
+        self.addCleanup(self.store.release_slot, slot)
+        self.assertIsNotNone(slot)
 
     def test_delete_before_job_creation_does_not_admit_job(self):
         original = self.store.acquire_session
