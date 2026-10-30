@@ -1,5 +1,6 @@
 *
 !Dockerfile
+!LICENSE
 !server.py
 !state.py
 !workspace.py

@@ -20,7 +20,7 @@ docker compose exec red-pen python scripts/doctor.py
 
 稿件、历史版本和任务状态都在 redpen-data 命名卷。重建容器时保留此卷；不要执行带 `--volumes` 的清理操作。部署升级前停服务，再备份数据卷。回滚时使用上一个部署包和对应备份，不要让新旧状态协调实现同时写同一数据目录。
 
-本机本轮未启动 Docker daemon，因此容器构建尚未实测；已实测的是干净部署包中的 Python 服务、进程重启和数据恢复。
+Compose 配置已通过 `docker compose config --quiet` 检查。本机本轮未启动 Docker daemon，因此容器构建尚未实测；已实测的是干净部署包中的 Python 服务、进程重启和数据恢复。
 
 ## 直接运行
 

@@ -9,7 +9,7 @@ import tempfile
 
 APP = Path(__file__).resolve().parents[1]
 FILES = ("server.py", "state.py", "workspace.py", "llm.py", "engine_bridge.py",
-         "Dockerfile", ".dockerignore", "compose.yaml", "deployment.env.example", "DEPLOYMENT.md",
+         "LICENSE", "Dockerfile", ".dockerignore", "compose.yaml", "deployment.env.example", "DEPLOYMENT.md",
          "scripts/doctor.py")
 
 
