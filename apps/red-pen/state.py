@@ -245,19 +245,31 @@ class Store(object):
         return job
 
     def update_job(self, job, **patch):
-        """整条回写。调用方持有会话写锁，所以不会两个进程同时改同一条。"""
-        job.update(patch)
+        """更新任务阶段。如果任务已被判定为中断/失败/完成，不再覆盖。
+
+        这是线上多进程场景的关键保护：_sweep_running 可能已经把任务标成 failed，
+        但执行线程还拿着 status=running 的旧对象；如果直接整条写回，会把终态洗回 running，
+        随后 finish_job 就会接受迟到结果。
+        """
         path = self._job_path(job["sid"], job["id"])
+        current = _read_json(path)
+        if current and current.get("status") not in (None, "running"):
+            # 已被判定终态，同步到内存对象并停止修改
+            job.update(current)
+            return job
+        job.update(patch)
         if not os.path.isdir(os.path.dirname(path)):
             return job
         _write_json_atomic(path, job)
         return job
 
     def finish_job(self, job, status, error=None, result=None):
-        """收尾。如果任务已经被判成中断，就不再覆盖——避免迟到的结果把失败洗成成功。"""
+        """收尾。如果任务已经被判成终态（非 running），就不再覆盖——
+        避免迟到的结果把失败洗成成功，也避免多个异常处理器互相覆盖。"""
         path = self._job_path(job["sid"], job["id"])
         current = _read_json(path) or job
-        if current.get("status") not in (None, "running") and status == "done":
+        if current.get("status") not in (None, "running"):
+            # 已经被别人（_sweep_running 或另一个异常处理器）判了终态
             job.update(current)
             job["discarded_result"] = True
             _write_json_atomic(path, job)
@@ -370,7 +382,9 @@ class Store(object):
             path = os.path.join(self.slot_dir, "%d.slot" % index)
             try:
                 if self._lock_is_dead(path):
-                    os.rmdir(path)
+                    # 双检：减小竞态窗口，避免误删另一个进程刚抢到的新槽
+                    if self._lock_is_dead(path):
+                        shutil.rmtree(path, ignore_errors=True)
             except OSError:
                 pass
             try:

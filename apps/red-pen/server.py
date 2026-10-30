@@ -144,6 +144,18 @@ def _heartbeat(sid, job_id, stop):
 
 # ---------------------------------------------------------------- 生成流程
 
+def _check_alive(job):
+    """工作线程在执行中途检查：任务是否已经被 sweep 成 failed。
+
+    如果已经被判终态，同步到内存对象并返回 False，让调用方停止继续写入。
+    """
+    current = STORE.get_job(job["sid"], job["id"], sweep=False)
+    if current and current.get("status") not in (None, "running"):
+        job.update(current)
+        return False
+    return True
+
+
 def run_job(job, ws):
     """真实阶段：读稿 → 调模型 → 过闸 → 出报告。每一步都有引擎或网络调用的实际结果。"""
     try:
@@ -178,9 +190,25 @@ def run_job(job, ws):
             job["simulated"] = meta.get("simulated", False)
             set_stage(job, 1, "done", "模型给出 %d 条批注%s" % (
                 len(marks), "（模拟）" if meta.get("simulated") else ""))
+
+            # 模型返回后、写入引擎前检查：任务可能已被 sweep 中断
+            if not _check_alive(job):
+                return
+
             set_stage(job, 2, "active", "第 %d 轮校验" % attempt)
             review = ws.review(marks, ctx["context_hash"])
             last = review
+
+            # review 写入了 marks.json；如果此时已被中断，要清理掉避免结果对外暴露
+            if not _check_alive(job):
+                try:
+                    marks_path = os.path.join(ws.root, "marks.json")
+                    if os.path.exists(marks_path):
+                        os.unlink(marks_path)
+                except OSError:
+                    pass
+                return
+
             if review["ok"]:
                 # 这一版用的写作目的单独存一份：以后翻旧版时用它自己的标准。
                 ws.save_brief_snapshot(ctx["version"], ctx.get("brief"))
@@ -199,6 +227,8 @@ def run_job(job, ws):
         set_stage(job, 3, "active")
         if not os.path.isdir(ws.root):
             raise JobFailure("这一篇已经被删掉了，这次批注不再写回。")
+        if not _check_alive(job):
+            return
         record = ws.record()
         if record is None:
             raise JobFailure("校验通过了但读不到 marks.json，请重试。")

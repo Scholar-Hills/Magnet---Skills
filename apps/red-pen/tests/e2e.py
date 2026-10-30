@@ -604,6 +604,98 @@ def test_limits(base_env):
         shutil.rmtree(data, ignore_errors=True)
 
 
+def test_interrupted_stays_failed(base_env):
+    """已中断的任务不能被工作线程的迟到更新洗回成功。
+
+    复现路径：任务在 running，工作线程持有旧对象；_sweep_running 把磁盘标成 failed；
+    工作线程的 set_stage -> update_job 把 running 写回；finish_job 看到 running，接受结果。
+    修复后 update_job/finish_job/_check_alive 都会先读磁盘，若已终态就不覆盖，
+    且 ws.review 写入的 marks.json 会在中断后被清理。
+    """
+    data = tempfile.mkdtemp(prefix="rp-data-")
+    env = dict(base_env)
+    env["REDPEN_ALLOW_MOCK"] = "1"
+    env["REDPEN_FAULT"] = "slow"
+    env["REDPEN_FAULT_SECONDS"] = "6"
+    env["REDPEN_HARD_JOB_SECONDS"] = "2"
+    env["REDPEN_STALE_JOB_SECONDS"] = "45"
+    server = Server(data, env)
+    client = Client(server.base)
+    try:
+        client.call("/api/draft", {"text": sample_text()})
+        client.call("/api/brief", {"audience": "家长", "purpose": "知道改期", "worries": []})
+        status, gen = client.call("/api/generate", {"request_id": "interrupt-1"})
+        check("中断用例：任务创建成功", status == 200, str(status))
+        job_id = gen["job"]["id"]
+
+        # 等 3 秒：任务 age > HARD_JOB_SECONDS(2)，被 sweep 成 failed
+        time.sleep(3)
+        status, job1 = client.call("/api/job?id=" + job_id)
+        check("中断用例：3 秒后任务已失败", job1.get("job", {}).get("status") == "failed",
+              json.dumps(job1, ensure_ascii=False)[:200])
+        msg = (job1.get("job", {}).get("error") or {}).get("message", "")
+        check("中断用例：失败原因说明白了", "已经" in msg or "中断" in msg or "太久" in msg, msg[:60])
+
+        # 再等 6 秒：mock 的 slow 完成，工作线程尝试 set_stage/finish_job
+        time.sleep(6)
+        status, job2 = client.call("/api/job?id=" + job_id)
+        check("中断用例：迟到结果没有洗白失败", job2.get("job", {}).get("status") == "failed",
+              json.dumps(job2, ensure_ascii=False)[:200])
+        check("中断用例：没有伪造结果", not job2.get("job", {}).get("result"),
+              json.dumps(job2.get("job", {}).get("result"), ensure_ascii=False)[:60])
+
+        # state / version / report / download 都不应该出现 view
+        status, st = client.call("/api/state")
+        check("中断用例：state 里没有 view",
+              not st.get("state", {}).get("review", {}).get("exists"),
+              json.dumps(st.get("state", {}).get("review"), ensure_ascii=False)[:80])
+        status, _v = client.call("/api/version?n=1")
+        check("中断用例：version 取不到", status == 404, str(status))
+        status, _r = client.call("/api/report")
+        check("中断用例：report 取不到", status == 404, str(status))
+        status, _body, _hdrs = client.raw("/api/download")
+        check("中断用例：download 取不到", status == 404, str(status))
+
+        # 原稿还在，可以重试
+        check("中断用例：稿子还在",
+              st.get("state", {}).get("has_draft") is True)
+    finally:
+        server.stop()
+        shutil.rmtree(data, ignore_errors=True)
+
+
+def test_slot_reclaim(base_env):
+    """进程退出后，它占的并发槽必须能被回收；活跃槽不能被误回收。"""
+    data = tempfile.mkdtemp(prefix="rp-data-")
+    try:
+        store = state.Store(os.path.join(data, "coord"))
+        # 占满 4 个槽
+        slots = [store.acquire_slot(4) for _ in range(4)]
+        check("槽回收：四个槽全抢到", all(s is not None for s in slots), str(slots))
+        check("槽回收：满后第五个抢不到", store.acquire_slot(4) is None)
+
+        # 模拟持有者退出：把 owner.json 里的 pid 改成不存在的 pid
+        for s in slots:
+            owner_path = os.path.join(s, "owner.json")
+            _bad = {"pid": 99999999, "host": state.HOST_TAG, "at": "x"}
+            with open(owner_path, "w", encoding="utf-8") as fh:
+                json.dump(_bad, fh)
+
+        # 现在四个槽都是死的，应该能重新抢到四个
+        new_slots = [store.acquire_slot(4) for _ in range(4)]
+        check("槽回收：死后四个额度全恢复", all(s is not None for s in new_slots), str(new_slots))
+
+        # 活跃槽不该被误回收：把 pid 改回当前进程
+        for s in new_slots:
+            owner_path = os.path.join(s, "owner.json")
+            _good = {"pid": os.getpid(), "host": state.HOST_TAG, "at": "x"}
+            with open(owner_path, "w", encoding="utf-8") as fh:
+                json.dump(_good, fh)
+        check("槽回收：活跃时抢不到第五个", store.acquire_slot(4) is None)
+    finally:
+        shutil.rmtree(data, ignore_errors=True)
+
+
 def test_keepalive_after_post(base_env):
     """POST 之后同一条连接还要能用。
 
@@ -1118,6 +1210,8 @@ def main():
     test_doctor()
     test_wait_budget(base_env)
     test_job_state_machine()
+    test_interrupted_stays_failed(base_env)
+    test_slot_reclaim(base_env)
     test_main_flow(base_env)
     test_bad_quote(base_env)
     test_shape_failure(base_env)

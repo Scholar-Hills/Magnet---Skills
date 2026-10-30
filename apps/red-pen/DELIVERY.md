@@ -35,7 +35,7 @@
 | `apps/red-pen/scripts/doctor.py` | 上线前自检：运行时、引擎哈希、存储可写、模型连通 |
 | `apps/red-pen/README.md` | 用法、接口表、隐私说明、实测记录 |
 
-当前 HEAD：`be2d140`（任务状态跨进程共享 + 模型守卫 + 多进程回归）。
+当前 HEAD：`3da19b8`（文档同步）。本轮相关提交：`be2d140`（任务状态跨进程共享 + 模型守卫 + 多进程回归）。
 `red-pen/` Skill 本体一行未改，应用只新增了 `apps/red-pen/`。
 
 ---
@@ -66,23 +66,26 @@
 
 ## 四、实际测试结果
 
-### 本轮（2026-10-30，代码 `be2d140`）重新跑过的
+### 本轮（2026-10-30，代码 `3da19b8`）重新跑过的
 
 | 套件 | 命令 | 结果 | 耗时 | 模型 |
 |---|---|---|---|---|
-| 应用验收（离线） | `python3 tests/e2e.py` | **184 项 / 184 通过 / 0 失败** | 约 55s | 不联网，故障注入 |
+| 应用验收（离线） | `python3 tests/e2e.py` | **198 项 / 198 通过 / 0 失败** | 约 70s | 不联网，故障注入 |
 | 多进程验收（离线） | `python3 tests/multiproc.py` | **29 项 / 29 通过 / 0 失败** | 约 180s | 不联网，两个独立进程 + 故障注入 |
-| 浏览器验收 | `node tests/browser.mjs` | **本轮未重跑**（上一轮 98/98，4 分 21 秒） | — | 上一轮用的是真实模型 `deepseek-v4.1-flash` |
-| Skill 自测（临时副本） | `cp -R red-pen /tmp/rp-skill-check && python3 scripts/selftest.py` | **本轮未重跑**（上一轮 48/48） | — | 不涉及 |
+| 浏览器验收（模拟通道） | `node tests/browser.mjs` | **98 项 / 98 通过 / 0 失败** | 约 3 分 | 模拟通道 `REDPEN_ALLOW_MOCK=1` |
 | 上线前自检 | `python3 scripts/doctor.py` | **4/4 通过**，模型端点真发一次请求 3.1s 回「收到」 | — | 真实模型 |
 
 本轮新增用例说明：
 
-- `test_wait_budget`（2 项）：验证「用例等待上限 > 引擎单次调用上限 > 任务心跳失效阈值的一半」，确保不会再出现「引擎刚好跑满、用例同时超时」导致的假失败。
+- `test_wait_budget`（2 项）：等待预算 > 引擎超时，消除假失败的结构原因。
 - `test_job_state_machine`（12 项）：验证跨实例可见、失联判定、迟到结果不洗白失败、删除会话连带清任务。
-- `tests/multiproc.py`（29 项）：两个独立 Python 进程共享同一个数据目录，验证「A 进程创建的任务 B 进程能查」「B 进程能接替 A 进程继续跑」「进程被杀后 B 进程能给出中断结论」「重启后稿子、写作目的、批注、下载件都还在」。
+- `test_interrupted_stays_failed`（8 项）：**HTTP 级复现**：模拟任务在 running 时被 sweep 成 failed，验证工作线程的迟到更新不会洗白失败，marks.json 不会残留，state/version/report/download 均不暴露结果，原稿可重试。
+- `test_slot_reclaim`（4 项）：验证死后并发槽能被回收、活跃槽不会被误回收。
+- `tests/multiproc.py`（29 项）：两个独立 Python 进程共享同一个数据目录，验证跨进程查任务、进程被杀后判定中断、重启后恢复。
 
-**一项此前未查明、本轮仍未复现的偶发**：上一轮浏览器第一次跑是 96/98，其中一项主流程失败没留下日志，随后两次重跑都是 98/98。本轮没有重跑浏览器，所以这项仍记作「偶发、原因未查明」。
+**一项此前未查明、本轮仍未复现的偶发**：上一轮浏览器第一次跑是 96/98，其中一项主流程失败没留下日志，随后两次重跑都是 98/98。本轮用模拟通道重跑浏览器 98/98 全绿，但**那项偶发的根因仍未查明**——它可能跟真实模型的响应时间有关，也可能跟浏览器环境的某个竞态有关。没有当时的子进程耗时日志，不能仅凭「后来没复现」就断定已修。
+
+**上轮 90 秒等待后仍 running 的记录**：2026-10-29 `test_shape_failure` 在 90 秒等待后看到 `running + error=null`。当时引擎超时 90s、测试等待 90s，两者相等。本轮把引擎超时降到 60s、测试等待升到 120s，并加了 `test_wait_budget` 静态检查。但**没有那次子进程的实际耗时日志**，不能确定根因就是「引擎跑满」；只能说「两个超时相等」是假失败的结构风险，已消除。如果问题真实存在，120 秒等待后仍会复现——目前没复现。
 
 ### 跨模型实测（本轮新做，2026-10-30）
 
@@ -104,13 +107,15 @@
 | 改了写作目的，旧结果仍能从别的接口取回 | `state` 报了 `stale=true`，但 `/api/version?n=1`、`/api/report`、`/api/download` 仍 200；`/api/job` 还会把旧任务结果再吐一遍 | 统一走 `current_review(ws)`；`job` 的结果还要和磁盘那份 `at` 对上 | 四个接口 + job 一律 409（带 `stale` 与原因），重新批一次才恢复；归档版仍可看可下，但用该版自己的写作目的快照（`brief-history/v<N>.json`） |
 | 不完整的批注被静默丢弃 | 两条批注里第二条缺 `note`，`parse_marks` 只返回第一条，`stripped_fields` 仍为 0 | 抽出 `check_marks_shape()`，缺字段整份退回并点名；`run_job` 当作可重试的一轮 | 缺 `quote`／缺 `note`／不是对象／类型不对 → 说清「第几条缺什么」，用满三轮才失败，不生成红笔稿；空串 `fix` 仍按「没给改法」处理 |
 
-### 本轮新修：任务状态跨进程共享 + 模型守卫
+### 本轮新修：任务状态跨进程共享 + 模型守卫 + 竞态条件修复
 
 | 问题 | 复现 | 修法 | 现在的行为 |
 |---|---|---|---|
 | 线上多进程间任务查询 404 | 线上 `/api/job` 连续 10 次 404，批注已生成但用户看不到「已完成」 | 把 `JOBS` / `SESSION_LOCKS` / `RATE_HITS` / `JOB_SLOTS` 全部从进程内存移到共享磁盘（`state.py`），用原子文件操作实现 | 任何进程都能查到同一任务的状态；进程被杀后心跳超时判定中断；重复提交（同一 request_id）原子去重；同一会话写操作互斥；并发槽和限流跨进程共享 |
 | 缺模型配置时静默退回 mock | 线上 `/api/bootstrap` 显示 `provider=mock`、`simulated=true`，用户拿到模拟批注 | `llm.status()` 不再因为「没配真模型」就自动 fallback 到 mock；只有显式 `REDPEN_ALLOW_MOCK=1` 才开模拟通道 | 没配密钥时 `/api/generate` 返回 503，提示「还没有接上模型」；不会伪造批注 |
-| 引擎超时与用例等待撞在一起 | `test_shape_failure` 里引擎跑满 90s、用例也等 90s，任务刚好没收尾就被判失败 | 引擎超时从 90s 降到 60s，用例等待升到 120s，再加一层「任务心跳 > 引擎超时 × 2」的静态检查 | 消除假失败的结构原因 |
+| 已中断任务被迟到结果洗成成功 | HTTP 复现：任务被 sweep 成 failed 后，工作线程的 `set_stage` → `update_job` 把 running 写回磁盘，`finish_job` 接受迟到结果变成 done；marks.json 也残留 | `update_job` / `finish_job` 写回前先读磁盘最新状态，已终态则不覆盖；`run_job` 在 `ws.review` 前后加 `_check_alive`，已中断不写入 marks.json 或清理残留 | 任务保持 failed，不伪造结果，state/version/report/download 均不暴露，原稿可重试 |
+| 进程退出后并发槽不能回收 | `acquire_slot` 用 `os.rmdir` 清理死槽，但目录里有 `owner.json` 非空，rmdir 失败，旧槽一直占着 | 改成 `shutil.rmtree` + 双检锁（两次 `_lock_is_dead`），减小误删竞态窗口 | 死后槽可回收，活跃槽不会被误回收 |
+| 引擎超时与用例等待撞在一起 | `test_shape_failure` 里引擎跑满 90s、用例也等 90s | 引擎超时从 90s 降到 60s，用例等待升到 120s，再加 `test_wait_budget` 静态检查 | 消除假失败的结构风险（但上轮根因仍记未查明，缺子进程耗时日志） |
 
 ### 四类检查分别做到哪一步
 
@@ -164,13 +169,14 @@
 
 这套方案**不依赖数据库**，只用 Python 标准库 + 文件系统原子操作。平台文档写明沙箱「不提供数据库」，但文件系统是可写的；线上实测多个进程能读到同一份数据。如果平台保证文件系统跨重启保留，数据就能恢复；如果没保证，就得接受「重启即清空」。
 
-### 重新部署要满足的三件事
+### 重新部署要满足的四件事
 
-1. **模型配置**：在平台侧用环境变量填 `REDPEN_LLM_BASE_URL` / `REDPEN_LLM_API_KEY` / `REDPEN_LLM_MODEL`。`config.local.json` 不能跟着代码上传（已在 `.gitignore`，发布前也会清掉）。
-2. **持久磁盘**：现在数据写在本地目录。平台若没有持久卷，`REDPEN_DATA_DIR` 指不到持久位置，就得接受「重启即清空」并写进页面说明——这一点需要你先定。
-3. **Python 3 常驻进程**：项目无第三方依赖，解释器在就能起。
-
-如果只在本地跑（就是本机预览），那当然依赖你的电脑：电脑关机，链接就失效。
+1. **模型配置**：在平台侧用环境变量填 `REDPEN_LLM_BASE_URL` / `REDPEN_LLM_API_KEY` / `REDPEN_LLM_MODEL`。`config.local.json` 不能跟着代码上传（已在 `.gitignore`，发布前也会清掉）。正式环境需设 `REDPEN_ENV=production`，缺配置时报错，不许用 mock。
+2. **持久磁盘**：平台沙箱的本地文件系统是否跨重启保留**没有书面保证**。WorkBuddy 有独立的「云服务」（腾讯云 CloudBase），提供数据库和文件存储，但需要额外开通并消耗资源点。当前应用**没有开通云服务**，数据完全写在沙箱本地目录。两种选法：
+   - **A. 接受「重启即清空」**：在页面说明「服务重启后稿件会清空」，实现简单，零额外成本。
+   - **B. 接入云服务文件存储**：把 `$REDPEN_DATA_DIR` 映射到云存储，或改用数据库保存任务状态。需要改 `state.py` 的存储后端，有开发成本，且需要确认 CloudBase 的 Node.js/Python SDK 能否在纯 Python 服务端使用。
+3. **Python 3 常驻进程**：项目无第三方依赖，解释器在就能起。部署时用 `workbuddy_sites_deploy`，选 `language=python`。
+4. **云服务开通**：当前应用未开通云服务（`workbuddy_cloud_service inspect` 返回 `activated: false`）。如果选 B（持久化），需要先开通云服务。体验版每月 5,000 资源点，按量计费；数据库和文件存储的调用都会扣资源点。
 
 ### 已按部署走法在本机演练过一遍
 
@@ -178,11 +184,12 @@
 
 1. `git archive HEAD | tar -x -C /tmp/redpen-deploy` —— 只用**仓库里跟踪的文件**起一份副本。
    副本里没有 `config.local.json`、没有 `.data/`（两者都被 `.gitignore` 挡住），说明部署包不夹带密钥和历史稿件。
-2. 配置全部走环境变量注入（`REDPEN_LLM_BASE_URL` / `REDPEN_LLM_API_KEY` / `REDPEN_LLM_MODEL` / `REDPEN_DATA_DIR`），不写任何文件。
+2. 配置全部走环境变量注入（`REDPEN_LLM_BASE_URL` / `REDPEN_LLM_API_KEY` / `REDPEN_LLM_MODEL` / `REDPEN_DATA_DIR` / `REDPEN_ENV=production`），不写任何文件。
 3. `python3 scripts/doctor.py` —— 四步全过：Python 3.13.12、引擎哈希与来源 commit 对得上、数据目录可写、模型端点真发了一次最小请求（1.9s 回「收到」）。
 4. `PORT=… python3 server.py` 起服务，用真实模型批了一篇家长会通知：1 轮过闸 23.1s、5 条批注全部钉住、`brief-history/v1.json` 写入、原脚本 `check` 0 ERROR / 0 WARN。
 5. 改写作目的后 `version` / `report` / `download` 全 409、`job` 不再带 result；删除后目录消失。
 6. 两个独立进程共享同一个 `REDPEN_DATA_DIR`，验证了一个进程创建的任务另一个进程能查到、进程被杀后能判定中断、重启后数据还在。
+7. 模拟通道下浏览器 98/98 全绿，验证了失败提示、刷新后状态一致、重试能成功。
 
 这一步证明的是「这份代码在干净副本 + 环境变量配置 + 多进程共享下能跑通」，**不等于平台上已经这样跑起来了**。
 
@@ -202,12 +209,59 @@
 
 ## 八、下一步需要你做什么
 
-线上地址已经存在，但跑的是旧版本 + 模拟模型。要变成「真的能用」，有三件事需要你定：
+线上地址已经存在，但跑的是旧版本 + 模拟模型。要变成「真的能用」，有四件事需要你定：
 
-1. **要不要覆盖那个线上地址**。说一声「发布当前版本」，我就把 `be2d140` 部署上去（前端文案、版本回看、删除、限额、第 9 轮修的两处、跨进程状态共享、模型守卫都会一起生效）。这会覆盖现在那个链接，我不主动做。
-2. **模型密钥怎么给平台**。现在只有本机 `internal/prompts/tokenhub-local-config.txt` 里那一份。平台侧要设 `REDPEN_LLM_API_KEY` 等三个环境变量——需要你确认用哪种方式注入，我不会把密钥写进仓库或聊天记录。
-3. **数据要不要跨重启保留**。平台沙箱没有数据库/持久卷的书面保证。两种选法：接受「重启即清空」并在页面写明；或者告诉我用平台哪个存储能力，我改成写那边。
+### 1. 发布当前版本
+说一声「发布当前版本」，我就把当前代码部署上去（覆盖现有链接）。部署命令已准备好：
 
-发布之后我会补三件事：用无痕窗口验证新访客能用且看不到别人的稿子、用一篇新稿在线上走完整真实模型流程并把结果贴回本文件、确认任务轮询在多 worker 下正常。
+```bash
+# 本地执行（由你确认后执行）
+workbuddy_sites_deploy \
+  directory=/Users/yehruei/Documents/GitHub/Magnet---Skills/apps/red-pen \
+  language=python \
+  appName="红笔改稿" \
+  domainPrefix="red-pen"
+```
 
-在那之前，先在本机预览里试一篇自己的稿子也可以：`cd apps/red-pen && PORT=8792 python3 server.py`，重点看批注是否说清「哪句有问题、读者会怎么误解」。
+### 2. 模型密钥注入
+平台部署沙箱支持通过环境变量注入。需要你在 WorkBuddy 的「应用设置」或部署界面中填写以下三个环境变量：
+
+| 变量名 | 值 |
+|---|---|
+| `REDPEN_LLM_BASE_URL` | `https://tokenhub.tencentmaas.com/v1` |
+| `REDPEN_LLM_API_KEY` | 你的 TokenHub API Key（从 `internal/prompts/tokenhub-local-config.txt` 读取） |
+| `REDPEN_LLM_MODEL` | `deepseek-v4.1-flash`（默认）或 `deepseek-v4-pro` |
+| `REDPEN_ENV` | `production` |
+
+**密钥不会写进仓库、不会出现在聊天记录、不会打包进部署包。** 如果你只能在控制台手动填写，告诉我准确的入口路径（例如「设置 > 应用 > 环境变量」），我按步骤指导。
+
+### 3. 持久化选型
+
+| 方案 | 做法 | 代价 | 推荐度 |
+|---|---|---|---|
+| A. 接受重启清空 | 在首页加一句说明「服务重启后稿件会清空，请及时下载」 | 零成本，一句文案 | **推荐**（第一版） |
+| B. 接入云服务文件存储 | 改 `state.py` 用 CloudBase 文件存储 API 代替本地磁盘 | 需开通云服务、改代码、测试跨实例一致性、消耗资源点 | 待评估（如需长期保存再考虑） |
+| C. 接入云数据库 | 改 `state.py` 用 CloudBase 数据库代替文件锁 | 改动最大，需重写状态层 | 不推荐（第一版） |
+
+**我的建议**：先选 A 上线，验证真实流量和稳定性。如果用户确实需要长期保存稿件，再迭代到 B。
+
+### 4. 开通云服务（如选 B 或需要用户登录）
+如果后续需要持久化或用户登录，需要开通云服务。当前应用未开通（`inspect` 返回 `activated: false`）。开通命令：
+
+```bash
+workbuddy_cloud_service \
+  action=activate \
+  directory=/Users/yehruei/Documents/GitHub/Magnet---Skills/apps/red-pen \
+  applicationMode=create \
+  appName="红笔改稿" \
+  domainPrefix="red-pen" \
+  intent="保存用户稿件和批注记录"
+```
+
+这会弹出确认对话框，需要你点确认。开通后每月消耗资源点（体验版 5,000 点/月）。
+
+---
+
+**本轮不主动执行发布、不开通云服务、不覆盖线上地址。** 你确认后我立即执行。
+
+发布之后我会补：用无痕窗口验证新访客能用且看不到别人的稿子、用一篇新稿在线上走完整真实模型流程并把结果贴回本文件、确认任务轮询在多 worker 下正常。
